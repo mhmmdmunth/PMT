@@ -2,7 +2,11 @@ node_modules/
 build/
 dist/
 coverage/
+tmp/
+.vercel/
 .DS_Store
 *.log
+*.sqlite
+*.db
 .env*
 !.env.example

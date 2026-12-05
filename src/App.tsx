@@ -14,13 +14,23 @@ import {
   ShipyardProject,
 } from './types';
 import { Header } from './components/Header';
-import { LoginScreen } from './components/LoginScreen';
-import { ProjectSelectionHub } from './components/ProjectSelectionHub';
-import { RepairListTable } from './components/RepairListTable';
 import { materialEstimationService } from './services/materialEstimationService';
 import { firebaseSyncService, CloudConnectionState, CLIENT_INSTANCE_ID } from './services/firebaseSyncService';
 import { collectProjectExtras, applyProjectExtras } from './services/projectExtrasSync';
-import { CustomDialogModal } from './components/CustomDialogModal';
+import { countWorkItems, getMeasurableLeafItems } from './utils/workItemCounting';
+
+const LoginScreen = lazy(() =>
+  import('./components/LoginScreen').then((m) => ({ default: m.LoginScreen }))
+);
+const ProjectSelectionHub = lazy(() =>
+  import('./components/ProjectSelectionHub').then((m) => ({ default: m.ProjectSelectionHub }))
+);
+const RepairListTable = lazy(() =>
+  import('./components/RepairListTable').then((m) => ({ default: m.RepairListTable }))
+);
+const CustomDialogModal = lazy(() =>
+  import('./components/CustomDialogModal').then((m) => ({ default: m.CustomDialogModal }))
+);
 
 const OpnameVerificationTable = lazy(() =>
   import('./components/OpnameVerificationTable').then((m) => ({ default: m.OpnameVerificationTable }))
@@ -57,6 +67,12 @@ const VesselProjectModal = lazy(() =>
 );
 const ExportImportModal = lazy(() =>
   import('./components/ExportImportModal').then((m) => ({ default: m.ExportImportModal }))
+);
+const GoogleSheetsSyncModal = lazy(() =>
+  import('./components/GoogleSheetsSyncModal').then((m) => ({ default: m.GoogleSheetsSyncModal }))
+);
+const GoogleDriveModal = lazy(() =>
+  import('./components/GoogleDriveModal').then((m) => ({ default: m.GoogleDriveModal }))
 );
 
 const TabLoadingFallback = (
@@ -128,6 +144,8 @@ export default function App() {
   const [isVesselModalOpen, setIsVesselModalOpen] = useState<boolean>(false);
   const [isExportImportModalOpen, setIsExportImportModalOpen] = useState<boolean>(false);
   const [exportImportDefaultTab, setExportImportDefaultTab] = useState<'export' | 'import'>('export');
+  const [isGoogleSheetsModalOpen, setIsGoogleSheetsModalOpen] = useState<boolean>(false);
+  const [isGoogleDriveModalOpen, setIsGoogleDriveModalOpen] = useState<boolean>(false);
 
   // Toast feedback state
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -690,6 +708,12 @@ export default function App() {
         } else if (isExportImportModalOpen) {
           setIsExportImportModalOpen(false);
           hasClosedModal = true;
+        } else if (isGoogleSheetsModalOpen) {
+          setIsGoogleSheetsModalOpen(false);
+          hasClosedModal = true;
+        } else if (isGoogleDriveModalOpen) {
+          setIsGoogleDriveModalOpen(false);
+          hasClosedModal = true;
         }
 
         if (hasClosedModal) {
@@ -709,6 +733,8 @@ export default function App() {
     isSqliteModalOpen,
     isVesselModalOpen,
     isExportImportModalOpen,
+    isGoogleSheetsModalOpen,
+    isGoogleDriveModalOpen,
   ]);
 
   // Compute Cost Summary for Tim PPC & Pimpro (Memoized to preserve Header React.memo)
@@ -721,7 +747,8 @@ export default function App() {
       subtotalByCategory[cat.id] = { name: cat.name, amount: 0, tonnage: 0 };
     });
 
-    workItems.forEach((item) => {
+    const measurableLeaves = getMeasurableLeafItems(workItems);
+    measurableLeaves.forEach((item) => {
       if (item.weightKg && item.weightKg > 0) {
         totalTonnageKg += item.weightKg;
       }
@@ -742,7 +769,7 @@ export default function App() {
 
     return {
       totalTonnageKg,
-      totalWorkItems: workItems.length,
+      totalWorkItems: countWorkItems(workItems),
       subtotalByCategory,
       totalBaseCost,
       marginPercent,
@@ -1025,7 +1052,7 @@ export default function App() {
     try {
       showToast('Mengunduh template impor Excel...');
       const { generateImportTemplate } = await import('./utils/fileImport');
-      generateImportTemplate(categories, workItems, vessel?.name);
+      await generateImportTemplate(categories, workItems, vessel?.name);
       showToast('Template Excel berhasil diunduh.');
     } catch (err) {
       console.error('Download template error:', err);
@@ -1146,16 +1173,45 @@ export default function App() {
   const handleNavigateToOpname = useCallback(() => setActiveTab('opname'), []);
   const handleNavigateToSatisfactionNote = useCallback(() => setActiveTab('satisfaction-note'), []);
   const handleOpenImportModal = useCallback(() => handleOpenExportImportModal('import'), [handleOpenExportImportModal]);
+  const handleOpenGoogleSheetsModal = useCallback(() => setIsGoogleSheetsModalOpen(true), []);
+  const handleCloseGoogleSheetsModal = useCallback(() => setIsGoogleSheetsModalOpen(false), []);
+  const handleOpenGoogleDriveModal = useCallback(() => setIsGoogleDriveModalOpen(true), []);
+  const handleCloseGoogleDriveModal = useCallback(() => setIsGoogleDriveModalOpen(false), []);
+
+  const handleRestoreProjectData = useCallback(
+    (importedData: any) => {
+      if (!importedData) return;
+      if (importedData.vessel) {
+        sqliteService.updateVessel({ ...sqliteService.getVessel(), ...importedData.vessel });
+      }
+      if (importedData.schedule) {
+        sqliteService.updateProjectSchedule({ ...sqliteService.getProjectSchedule(), ...importedData.schedule });
+      }
+      if (importedData.signatures) {
+        sqliteService.updateSignatures({ ...sqliteService.getSignatures(), ...importedData.signatures });
+      }
+      if (Array.isArray(importedData.workItems)) {
+        sqliteService.importWorkItems(importedData.workItems, 'replace');
+      } else if (Array.isArray(importedData)) {
+        sqliteService.importWorkItems(importedData, 'replace');
+      }
+      sqliteService.flushPersist();
+      loadDataFromSqlite();
+    },
+    [loadDataFromSqlite]
+  );
 
   // VIEW 1: Login Screen (Shown when requested or logging in for a project)
   if (currentView === 'login') {
     return (
       <div className="min-h-screen bg-slate-900 font-sans selection:bg-emerald-500 selection:text-white">
-        <LoginScreen
-          onLoginSuccess={handleLoginSuccess}
-          pendingProjectName={pendingProjectName}
-          onBackToHub={() => setCurrentView('projects-hub')}
-        />
+        <Suspense fallback={TabLoadingFallback}>
+          <LoginScreen
+            onLoginSuccess={handleLoginSuccess}
+            pendingProjectName={pendingProjectName}
+            onBackToHub={() => setCurrentView('projects-hub')}
+          />
+        </Suspense>
         {toastMessage && (
           <div className="fixed bottom-6 right-6 z-50 bg-slate-900 text-white text-xs px-4 py-2.5 rounded-xl shadow-lg border border-slate-700 flex items-center gap-2 animate-in fade-in slide-in-from-bottom-2">
             <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
@@ -1170,32 +1226,38 @@ export default function App() {
   if (currentView === 'projects-hub' || !currentProject) {
     return (
       <div className="min-h-screen bg-slate-950 font-sans selection:bg-emerald-500 selection:text-white flex flex-col">
-        <ProjectSelectionHub
-          currentUser={currentUser}
-          onSelectProject={handleSelectProject}
-          onLogout={handleLogout}
-          onOpenLogin={handleOpenLogin}
-          onNotify={showToast}
-          onConfirm={showCustomConfirm}
-          cloudConnectionState={cloudConnectionState}
-          isCloudSyncing={isCloudSyncing}
-          lastCloudSyncAt={lastCloudSyncAt}
-          onSyncCloud={() => handleForceCloudSync(false)}
-        />
+        <Suspense fallback={TabLoadingFallback}>
+          <ProjectSelectionHub
+            currentUser={currentUser}
+            onSelectProject={handleSelectProject}
+            onLogout={handleLogout}
+            onOpenLogin={handleOpenLogin}
+            onNotify={showToast}
+            onConfirm={showCustomConfirm}
+            cloudConnectionState={cloudConnectionState}
+            isCloudSyncing={isCloudSyncing}
+            lastCloudSyncAt={lastCloudSyncAt}
+            onSyncCloud={() => handleForceCloudSync(false)}
+          />
+        </Suspense>
         {toastMessage && (
           <div className="fixed bottom-6 right-6 z-50 bg-slate-900 text-white text-xs px-4 py-2.5 rounded-xl shadow-lg border border-slate-700 flex items-center gap-2 animate-in fade-in slide-in-from-bottom-2">
             <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
             <span>{toastMessage}</span>
           </div>
         )}
-        <CustomDialogModal
-          isOpen={dialogState.isOpen}
-          type={dialogState.type}
-          title={dialogState.title}
-          message={dialogState.message}
-          onConfirm={dialogState.onConfirm}
-          onClose={() => setDialogState((prev) => ({ ...prev, isOpen: false }))}
-        />
+        {dialogState.isOpen && (
+          <Suspense fallback={null}>
+            <CustomDialogModal
+              isOpen={dialogState.isOpen}
+              type={dialogState.type}
+              title={dialogState.title}
+              message={dialogState.message}
+              onConfirm={dialogState.onConfirm}
+              onClose={() => setDialogState((prev) => ({ ...prev, isOpen: false }))}
+            />
+          </Suspense>
+        )}
       </div>
     );
   }
@@ -1210,7 +1272,7 @@ export default function App() {
         costSummary={costSummary}
         surveyCount={defectSurveys.length}
         unsyncedSurveyCount={unsyncedSurveyCount}
-        totalWorkItemsCount={workItems.length}
+        totalWorkItemsCount={costSummary.totalWorkItems}
         saveStatus={saveStatus}
         lastSavedTime={lastSavedTime}
         activeTab={activeTab}
@@ -1234,27 +1296,32 @@ export default function App() {
         onQuickExportPdf={handleOpenPdfModal}
         onDownloadTemplate={handleDownloadTemplate}
         onManualSave={handleManualSave}
+        onOpenGoogleDriveModal={handleOpenGoogleDriveModal}
+        onOpenGoogleSheetsModal={handleOpenGoogleSheetsModal}
       />
 
       {/* Main Content Area */}
       <main className="w-full max-w-full min-w-0 px-2 sm:px-3 py-3 flex-1">
         {activeTab === 'repair-list' && (
-          <RepairListTable
-            categories={categories}
-            workItems={workItems}
-            projectId={activeProjectId}
-            vessel={vessel}
-            schedule={schedule}
-            onAddItem={handleAddWorkItem}
-            onUpdateItem={handleUpdateWorkItem}
-            onDeleteItem={handleDeleteWorkItem}
-            onBulkDeleteItems={handleBulkDeleteWorkItems}
-            onClearAllItems={handleClearAllWorkItems}
-            onBatchSaveWorkItems={handleBatchSaveWorkItems}
-            onExportExcel={handleExportExcel}
-            onImportWorkItems={handleImportWorkItems}
-            onNotify={showToast}
-          />
+          <Suspense fallback={TabLoadingFallback}>
+            <RepairListTable
+              categories={categories}
+              workItems={workItems}
+              projectId={activeProjectId}
+              vessel={vessel}
+              schedule={schedule}
+              onAddItem={handleAddWorkItem}
+              onUpdateItem={handleUpdateWorkItem}
+              onDeleteItem={handleDeleteWorkItem}
+              onBulkDeleteItems={handleBulkDeleteWorkItems}
+              onClearAllItems={handleClearAllWorkItems}
+              onBatchSaveWorkItems={handleBatchSaveWorkItems}
+              onExportExcel={handleExportExcel}
+              onImportWorkItems={handleImportWorkItems}
+              onNotify={showToast}
+              onOpenGoogleSheetsSync={handleOpenGoogleSheetsModal}
+            />
+          </Suspense>
         )}
 
         {activeTab === 'material-estimation' && (
@@ -1290,6 +1357,7 @@ export default function App() {
               onExportExcel={handleExportExcel}
               onExportPdf={handleOpenPdfModal}
               onExportWord={handleQuickExportWord}
+              onOpenGoogleSheetsSync={handleOpenGoogleSheetsModal}
             />
           </Suspense>
         )}
@@ -1380,6 +1448,7 @@ export default function App() {
               onNavigateToOpname={handleNavigateToOpname}
               onNavigateToSatisfactionNote={handleNavigateToSatisfactionNote}
               onNotify={showToast}
+              onOpenGoogleSheetsSync={handleOpenGoogleSheetsModal}
             />
           </Suspense>
         )}
@@ -1468,14 +1537,18 @@ export default function App() {
         </Suspense>
       )}
 
-      <CustomDialogModal
-        isOpen={dialogState.isOpen}
-        type={dialogState.type}
-        title={dialogState.title}
-        message={dialogState.message}
-        onConfirm={dialogState.onConfirm}
-        onClose={handleCloseDialog}
-      />
+      {dialogState.isOpen && (
+        <Suspense fallback={null}>
+          <CustomDialogModal
+            isOpen={dialogState.isOpen}
+            type={dialogState.type}
+            title={dialogState.title}
+            message={dialogState.message}
+            onConfirm={dialogState.onConfirm}
+            onClose={handleCloseDialog}
+          />
+        </Suspense>
+      )}
 
       {isExportImportModalOpen && (
         <Suspense fallback={null}>
@@ -1498,6 +1571,41 @@ export default function App() {
             onNotify={showToast}
             onConfirm={showCustomConfirm}
             onAlert={showCustomAlert}
+            onOpenGoogleDrive={handleOpenGoogleDriveModal}
+          />
+        </Suspense>
+      )}
+
+      {isGoogleSheetsModalOpen && (
+        <Suspense fallback={null}>
+          <GoogleSheetsSyncModal
+            isOpen={isGoogleSheetsModalOpen}
+            onClose={handleCloseGoogleSheetsModal}
+            vessel={vessel}
+            schedule={schedule}
+            categories={categories}
+            workItems={workItems}
+            opnameItems={opnameItems}
+            projectId={activeProjectId}
+            onApplyImportedItems={(items, mode) => handleImportWorkItems(items, mode)}
+            onShowToast={showToast}
+          />
+        </Suspense>
+      )}
+
+      {isGoogleDriveModalOpen && (
+        <Suspense fallback={null}>
+          <GoogleDriveModal
+            isOpen={isGoogleDriveModalOpen}
+            onClose={handleCloseGoogleDriveModal}
+            vessel={vessel}
+            schedule={schedule}
+            categories={categories}
+            workItems={workItems}
+            defectSurveys={defectSurveys}
+            signatures={signatures}
+            onRestoreProjectData={handleRestoreProjectData}
+            onNotify={showToast}
           />
         </Suspense>
       )}

@@ -1,4 +1,3 @@
-import * as pdfjsLib from 'pdfjs-dist';
 import { VesselSpec, ProjectSchedule, WorkCategory, WorkItem } from '../types';
 import {
   ParseResult,
@@ -9,15 +8,6 @@ import {
   normalizeDimensionString,
   parseFlexibleNumber,
 } from './fileImport';
-
-// Initialize PDF.js worker if window/worker is available
-try {
-  if (typeof window !== 'undefined' && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
-    pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version || '3.11.174'}/pdf.worker.min.js`;
-  }
-} catch (err) {
-  console.warn('PDF.js worker initialization warning:', err);
-}
 
 /**
  * Parses a PDF file (e.g. Repair List PDF document) into structured WorkItems and Vessel Specs
@@ -39,6 +29,14 @@ export async function parsePdfRepairListFile(
   }
 
   try {
+    const pdfjsLib = await import('pdfjs-dist');
+    try {
+      if (typeof window !== 'undefined' && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
+        pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version || '3.11.174'}/pdf.worker.min.js`;
+      }
+    } catch (err) {
+      console.warn('PDF.js worker initialization warning:', err);
+    }
     const arrayBuffer = await file.arrayBuffer();
     const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
     const pdfDoc = await loadingTask.promise;

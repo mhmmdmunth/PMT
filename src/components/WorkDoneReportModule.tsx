@@ -14,9 +14,14 @@ import {
 } from 'lucide-react';
 import { WorkItem, WorkCategory, VesselSpec, ProjectSchedule } from '../types';
 import { TonnageCalculator } from '../utils/tonnageCalculator';
-import { generateWorkDoneReportPdf } from '../utils/pdfExport';
-import { exportWorkDoneReportExcel } from '../utils/excelExport';
 import { notifyCloudDirty } from '../services/projectExtrasSync';
+import {
+  countWorkItems,
+  getCountableWorkUnits,
+  getMeasurableLeafItems,
+  getUnitOpnamePercent,
+  isUnitOpnameVerified,
+} from '../utils/workItemCounting';
 
 interface WorkDoneReportModuleProps {
   opnameItems: WorkItem[];
@@ -82,19 +87,40 @@ export const WorkDoneReportModule: React.FC<WorkDoneReportModuleProps> = ({
 
   const sortedCategories = [...categories].sort((a, b) => a.sortOrder - b.sortOrder);
 
-  // Total stats
-  const totalItems = effectiveItems.length;
-  const verifiedItems = effectiveItems.filter((i) => i.opnameStatus === 'Terverifikasi' || (i.opnamePercent || 0) >= 100).length;
-  const inProgressItems = effectiveItems.filter((i) => (i.opnamePercent || 0) > 0 && (i.opnamePercent || 0) < 100).length;
+  // Total stats (mengikuti aturan hitung item Qty/Satuan hierarkis & anti double-counting)
+  const countableUnits = getCountableWorkUnits(effectiveItems);
+  const measurableLeaves = getMeasurableLeafItems(effectiveItems);
+
+  const totalItems = countableUnits.length;
+  const verifiedItems = countableUnits.filter(isUnitOpnameVerified).length;
+  const inProgressItems = countableUnits.filter((u) => {
+    const pct = getUnitOpnamePercent(u);
+    return !isUnitOpnameVerified(u) && pct > 0 && pct < 100;
+  }).length;
   const completionPercent = totalItems > 0 ? Math.round((verifiedItems / totalItems) * 100) : 0;
 
-  const totalWeightKg = effectiveItems.reduce((sum, item) => sum + (item.weightKg || 0), 0);
-  const totalCostRp = effectiveItems.reduce((sum, item) => sum + (item.totalPrice || 0), 0);
+  const totalWeightKg = measurableLeaves.reduce((sum, item) => sum + (item.weightKg || 0), 0);
+  const totalCostRp = measurableLeaves.reduce((sum, item) => sum + (item.totalPrice || 0), 0);
+
+  const filteredEffectiveItems = effectiveItems.filter((item) => {
+    if (categoryFilter !== 'ALL' && item.categoryId !== categoryFilter) return false;
+    if (statusFilter === 'Terverifikasi' && item.opnameStatus !== 'Terverifikasi' && (item.opnamePercent || 0) < 100) return false;
+    if (statusFilter === 'Dalam Pengerjaan' && ((item.opnamePercent || 0) === 0 || item.opnameStatus === 'Terverifikasi')) return false;
+    if (searchQuery.trim() !== '') {
+      const q = searchQuery.toLowerCase();
+      const matchDesc = (item.description || '').toLowerCase().includes(q);
+      const matchNotes = (item.notes || '').toLowerCase().includes(q);
+      const matchSat = (notesMap[item.id] || '').toLowerCase().includes(q);
+      if (!matchDesc && !matchNotes && !matchSat) return false;
+    }
+    return true;
+  });
 
   const handleExportPdf = async () => {
     try {
       setIsExporting(true);
       if (onNotify) onNotify('📄 Mengekspor Work Done / Docking Report PDF resmi...');
+      const { generateWorkDoneReportPdf } = await import('../utils/pdfExport');
       await generateWorkDoneReportPdf(vessel, schedule, categories, effectiveItems, notesMap);
       if (onNotify) onNotify('✅ Berhasil mengunduh Work Done Report PDF!');
     } catch (e) {
@@ -109,6 +135,7 @@ export const WorkDoneReportModule: React.FC<WorkDoneReportModuleProps> = ({
     try {
       setIsExporting(true);
       if (onNotify) onNotify('📊 Mengekspor Work Done Report Excel (.xlsx)...');
+      const { exportWorkDoneReportExcel } = await import('../utils/excelExport');
       await exportWorkDoneReportExcel(vessel, schedule, categories, effectiveItems, notesMap);
       if (onNotify) onNotify('✅ Berhasil mengunduh Work Done Report Excel!');
     } catch (e) {
@@ -320,7 +347,7 @@ export const WorkDoneReportModule: React.FC<WorkDoneReportModuleProps> = ({
         </div>
 
         <div className="text-xs font-semibold text-slate-500">
-          Menampilkan <strong className="text-slate-900 font-mono">{effectiveItems.length}</strong> item
+          Menampilkan <strong className="text-slate-900 font-mono">{countWorkItems(filteredEffectiveItems, effectiveItems)}</strong> item
         </div>
       </div>
 
@@ -351,7 +378,7 @@ export const WorkDoneReportModule: React.FC<WorkDoneReportModuleProps> = ({
               <div className="bg-[#0b2545] px-5 py-3 font-bold text-white text-xs flex items-center justify-between">
                 <span>Kategori {category.code}: {category.name}</span>
                 <span className="px-2 py-0.5 bg-slate-800 text-amber-300 rounded-md text-[10px] font-mono font-bold">
-                  {categoryItems.length} Item
+                  {countWorkItems(categoryItems, effectiveItems.filter((i) => i.categoryId === category.id))} Item
                 </span>
               </div>
 

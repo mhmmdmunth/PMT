@@ -1568,7 +1568,7 @@ class SqliteService {
         console.error('updateVessel retry error', err);
       }
     }
-    this.executePersist();
+    this.persist();
     this.notifyListeners();
   }
 
@@ -1702,7 +1702,7 @@ class SqliteService {
         console.error('updateProjectSchedule retry error', err);
       }
     }
-    this.executePersist();
+    this.persist();
     this.notifyListeners();
   }
 
@@ -1734,7 +1734,7 @@ class SqliteService {
         });
 
         if (hasMissing) {
-          this.executePersist();
+          this.persist();
         }
 
         return list.sort((a, b) => a.sortOrder - b.sortOrder);
@@ -2419,7 +2419,7 @@ class SqliteService {
     if (!this.db) return;
     try {
       this.db.run('DELETE FROM work_items');
-      this.executePersist();
+      this.persist();
       this.notifyListeners();
     } catch (e) {
       console.error('clearAllWorkItems error', e);
@@ -2434,7 +2434,7 @@ class SqliteService {
     }
 
     if (items.length === 0) {
-      this.executePersist();
+      this.persist();
       this.notifyListeners();
       return;
     }
@@ -2809,7 +2809,7 @@ class SqliteService {
     if (!this.db) return;
     try {
       this.db.run('DELETE FROM opname_work_items');
-      this.executePersist();
+      this.persist();
       this.notifyListeners();
     } catch (e) {
       console.error('clearAllOpnameWorkItems error', e);
@@ -2824,7 +2824,7 @@ class SqliteService {
     }
 
     if (items.length === 0) {
-      this.executePersist();
+      this.persist();
       this.notifyListeners();
       return;
     }

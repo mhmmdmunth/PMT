@@ -42,7 +42,9 @@ import {
 } from 'lucide-react';
 import { WorkCategory, WorkItem, VesselSpec, ProjectSchedule, UserProfile, Signatures } from '../types';
 import { TonnageCalculator } from '../utils/tonnageCalculator';
-import { exportBapoPdf } from '../utils/pdfExport';
+import { hasDirectWorkScope, getDescendants, ResolvedVendorInfo, getResolvedVendorInfo } from '../utils/vendorHelper';
+export { hasDirectWorkScope, getDescendants, getResolvedVendorInfo };
+export type { ResolvedVendorInfo };
 import { MaterialTypeSelector } from './MaterialTypeSelector';
 import { evaluateExcelFormula } from '../utils/excelFormula';
 import {
@@ -55,6 +57,15 @@ import { useSpreadsheetTable, OPNAME_COLUMNS } from '../hooks/useSpreadsheetTabl
 import { SpreadsheetToolbar } from './SpreadsheetToolbar';
 import { SpreadsheetContextMenu } from './SpreadsheetContextMenu';
 import { SpreadsheetCell } from './SpreadsheetCell';
+import {
+  countWorkItems,
+  getCountableWorkUnits,
+  getMeasurableLeafItems,
+  getUnitOpnamePercent,
+  getUnitOpnameStatus,
+  getUnitResolvedVendor,
+  isUnitOpnameVerified,
+} from '../utils/workItemCounting';
 
 interface OpnameVerificationTableProps {
   categories: WorkCategory[];
@@ -73,6 +84,7 @@ interface OpnameVerificationTableProps {
   onExportExcel?: () => void;
   onExportPdf?: () => void;
   onExportWord?: () => void;
+  onOpenGoogleSheetsSync?: () => void;
 }
 
 const VENDOR_PRESETS = [
@@ -140,117 +152,6 @@ const OPNAME_STATUSES: Array<{
   },
 ];
 
-// Helper: Check if an item has physical scope (QTY or WEIGHT > 0)
-export const hasDirectWorkScope = (item: WorkItem): boolean => {
-  const qty = typeof item.qty === 'string' ? parseFloat(item.qty) || 0 : (item.qty ?? 0);
-  const weight = typeof item.weightKg === 'string' ? parseFloat(item.weightKg) || 0 : (item.weightKg ?? 0);
-  return qty > 0 || weight > 0;
-};
-
-// Helper: Get all descendant items for a parent (matching by parentId or hierarchy number prefix)
-export const getDescendants = (parent: WorkItem, allItems: WorkItem[]): WorkItem[] => {
-  const result: WorkItem[] = [];
-  const queue: string[] = [parent.id];
-  const visited = new Set<string>([parent.id]);
-
-  while (queue.length > 0) {
-    const curId = queue.shift()!;
-    allItems.forEach((w) => {
-      if (visited.has(w.id)) return;
-      const isDirectChild = w.parentId === curId;
-      const isNumberChild = Boolean(
-        parent.categoryId === w.categoryId &&
-        parent.itemNo &&
-        w.itemNo &&
-        w.itemNo.startsWith(`${parent.itemNo}.`)
-      );
-
-      if (isDirectChild || isNumberChild) {
-        visited.add(w.id);
-        result.push(w);
-        queue.push(w.id);
-      }
-    });
-  }
-
-  return result;
-};
-
-export interface ResolvedVendorInfo {
-  directVendor: string;
-  hasScope: boolean;
-  isInherited: boolean;
-  displayVendor: string;
-  childVendors: string[];
-  scopedChildCount: number;
-  scopedChildWithVendorCount: number;
-}
-
-// Helper: Resolve vendor information considering hierarchy and QTY/WEIGHT
-export const getResolvedVendorInfo = (item: WorkItem, allItems: WorkItem[]): ResolvedVendorInfo => {
-  const directVendor = (item.subcontractor || item.assignedTo || '').trim();
-  const hasScope = hasDirectWorkScope(item);
-
-  if (hasScope) {
-    return {
-      directVendor,
-      hasScope: true,
-      isInherited: false,
-      displayVendor: directVendor,
-      childVendors: [],
-      scopedChildCount: 0,
-      scopedChildWithVendorCount: 0,
-    };
-  }
-
-  // Not directly scoped: look at child components that have QTY/WEIGHT
-  const descendants = getDescendants(item, allItems);
-  const scopedChildren = descendants.filter(hasDirectWorkScope);
-  const childVendorsSet = new Set<string>();
-  let scopedChildWithVendorCount = 0;
-
-  scopedChildren.forEach((child) => {
-    const v = (child.subcontractor || child.assignedTo || '').trim();
-    if (v) {
-      childVendorsSet.add(v);
-      scopedChildWithVendorCount++;
-    }
-  });
-
-  const childVendors = Array.from(childVendorsSet);
-
-  if (childVendors.length === 1) {
-    return {
-      directVendor,
-      hasScope: false,
-      isInherited: true,
-      displayVendor: childVendors[0],
-      childVendors,
-      scopedChildCount: scopedChildren.length,
-      scopedChildWithVendorCount,
-    };
-  } else if (childVendors.length > 1) {
-    return {
-      directVendor,
-      hasScope: false,
-      isInherited: true,
-      displayVendor: childVendors.join(', '),
-      childVendors,
-      scopedChildCount: scopedChildren.length,
-      scopedChildWithVendorCount,
-    };
-  } else {
-    return {
-      directVendor,
-      hasScope: false,
-      isInherited: false,
-      displayVendor: directVendor,
-      childVendors: [],
-      scopedChildCount: scopedChildren.length,
-      scopedChildWithVendorCount: 0,
-    };
-  }
-};
 
 export const OpnameVerificationTable: React.FC<OpnameVerificationTableProps> = ({
   categories,
@@ -266,6 +167,7 @@ export const OpnameVerificationTable: React.FC<OpnameVerificationTableProps> = (
   onBatchUpdateItems,
   onClearAllItems,
   onSyncFromRepairList,
+  onOpenGoogleSheetsSync,
 }) => {
   // Search and filters
   const [searchQuery, setSearchQuery] = useState('');
@@ -415,26 +317,25 @@ export const OpnameVerificationTable: React.FC<OpnameVerificationTableProps> = (
     });
   }, [workItems, categories, selectedCategory, selectedVendor, selectedStatus, searchQuery]);
 
-  // Executive summary statistics
+  const countableUnits = useMemo(() => getCountableWorkUnits(workItems), [workItems]);
+
+  // Executive summary statistics (mengikuti aturan hitung item Qty/Satuan hierarkis)
   const stats = useMemo(() => {
-    const total = workItems.length;
+    const total = countableUnits.length;
     let verifiedCount = 0;
     let pendingCount = 0;
     let reworkCount = 0;
     let withVendorCount = 0;
-    let totalDirectScoped = 0;
+    const totalDirectScoped = countableUnits.length;
 
-    workItems.forEach((w) => {
-      const status = w.opnameStatus || 'Belum Diperiksa';
+    countableUnits.forEach((unit) => {
+      const status = getUnitOpnameStatus(unit);
       if (status === 'Terverifikasi') verifiedCount++;
       else if (status === 'Revisi / Temuan' || status === 'Ditolak') reworkCount++;
       else pendingCount++;
 
-      if (hasDirectWorkScope(w)) {
-        totalDirectScoped++;
-        if ((w.subcontractor || w.assignedTo || '').trim()) {
-          withVendorCount++;
-        }
+      if (getUnitResolvedVendor(unit)) {
+        withVendorCount++;
       }
     });
 
@@ -449,7 +350,7 @@ export const OpnameVerificationTable: React.FC<OpnameVerificationTableProps> = (
       verifiedPercent,
       vendorCount: existingVendors.length,
     };
-  }, [workItems, existingVendors]);
+  }, [countableUnits, existingVendors]);
 
   // Filtered work items specific to BAPO report
   const bapoFilteredWorkItems = useMemo(() => {
@@ -494,19 +395,23 @@ export const OpnameVerificationTable: React.FC<OpnameVerificationTableProps> = (
 
   // Statistics for the BAPO sheet
   const bapoStats = useMemo(() => {
-    const totalItems = bapoFilteredWorkItems.length;
+    const bapoUnits = getCountableWorkUnits(bapoFilteredWorkItems, workItems);
+    const bapoLeaves = getMeasurableLeafItems(bapoFilteredWorkItems);
+    const totalItems = bapoUnits.length;
     let totalContractQty = 0;
     let totalOpnameQty = 0;
     let verifiedItemsCount = 0;
     let totalPercentSum = 0;
     let totalWeightKg = 0;
 
-    bapoFilteredWorkItems.forEach((w) => {
-      const isVerified = w.opnameStatus === 'Terverifikasi' || (w.opnamePercent || 0) >= 100;
-      if (isVerified) verifiedItemsCount++;
+    bapoUnits.forEach((unit) => {
+      if (isUnitOpnameVerified(unit)) verifiedItemsCount++;
+      totalPercentSum += getUnitOpnamePercent(unit);
+    });
+
+    bapoLeaves.forEach((w) => {
       totalContractQty += Number(w.qty) || 0;
       totalOpnameQty += Number(w.opnameQty !== undefined && w.opnameQty !== null ? w.opnameQty : w.qty || 0);
-      totalPercentSum += Number(w.opnamePercent || (isVerified ? 100 : 0));
       totalWeightKg += Number(w.weightKg) || 0;
     });
 
@@ -522,7 +427,7 @@ export const OpnameVerificationTable: React.FC<OpnameVerificationTableProps> = (
       verifiedPercent,
       totalWeightKg,
     };
-  }, [bapoFilteredWorkItems]);
+  }, [bapoFilteredWorkItems, workItems]);
 
   // Handlers for individual item verification & vendor update
   const handleVendorSave = (item: WorkItem, newVendor: string, forceCascade = false) => {
@@ -1450,6 +1355,7 @@ export const OpnameVerificationTable: React.FC<OpnameVerificationTableProps> = (
         verifiedByTitle: 'Owner Representative / Surveyor',
       };
 
+      const { exportBapoPdf } = await import('../utils/pdfExport');
       await exportBapoPdf({
         vessel: vessel || {
           id: 'vessel-1',
@@ -1627,7 +1533,7 @@ export const OpnameVerificationTable: React.FC<OpnameVerificationTableProps> = (
                   : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
               }`}
             >
-              Semua ({workItems.length})
+              Semua ({stats.total})
             </button>
             <button
               onClick={() => setSelectedVendor('unassigned')}
@@ -1637,12 +1543,17 @@ export const OpnameVerificationTable: React.FC<OpnameVerificationTableProps> = (
                   : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200'
               }`}
             >
-              Belum Ditentukan ({workItems.length - stats.withVendorCount})
+              Belum Ditentukan ({Math.max(0, stats.total - stats.withVendorCount)})
             </button>
             {existingVendors.map((v) => {
-              const count = workItems.filter(
-                (w) => (w.subcontractor || w.assignedTo || '').trim().toLowerCase() === v.toLowerCase()
-              ).length;
+              const targetVendor = v.toLowerCase();
+              const count = countableUnits.filter((unit) => {
+                const resolvedVendor = getUnitResolvedVendor(unit).toLowerCase();
+                if (resolvedVendor === targetVendor) return true;
+                return unit.constituents.some(
+                  (c) => (c.subcontractor || c.assignedTo || '').trim().toLowerCase() === targetVendor
+                );
+              }).length;
               const isSelected = selectedVendor.toLowerCase() === v.toLowerCase();
               return (
                 <button
@@ -1753,7 +1664,7 @@ export const OpnameVerificationTable: React.FC<OpnameVerificationTableProps> = (
             </button>
 
             <span className="text-xs text-slate-500 font-mono">
-              Menampilkan <span className="font-bold text-slate-800">{filteredWorkItems.length}</span> item
+              Menampilkan <span className="font-bold text-slate-800">{countWorkItems(filteredWorkItems, workItems)}</span> item
             </span>
           </div>
         </div>
@@ -1826,6 +1737,7 @@ export const OpnameVerificationTable: React.FC<OpnameVerificationTableProps> = (
             onPaste={spreadsheet.pasteActiveCell}
             onClearCell={spreadsheet.clearActiveCell}
             onDeleteRow={(id) => onDeleteItem && onDeleteItem(id)}
+            onOpenGoogleSheetsSync={onOpenGoogleSheetsSync}
             toastMessage={spreadsheet.toastMessage}
           />
 
@@ -1905,7 +1817,9 @@ export const OpnameVerificationTable: React.FC<OpnameVerificationTableProps> = (
                   const catTotalItems = workItems.filter(
                     (item) => item.categoryId === cat.id || item.categoryId === cat.code
                   );
-                  const catVerifiedCount = catTotalItems.filter((w) => w.opnameStatus === 'Terverifikasi').length;
+                  const catTotalUnits = getCountableWorkUnits(catTotalItems);
+                  const catFilteredCount = countWorkItems(catItems, catTotalItems);
+                  const catVerifiedCount = catTotalUnits.filter(isUnitOpnameVerified).length;
 
                   return (
                     <React.Fragment key={cat.id}>
@@ -1931,7 +1845,7 @@ export const OpnameVerificationTable: React.FC<OpnameVerificationTableProps> = (
                                 KATEGORI {cat.code}. {cat.name}
                               </span>
                               <span className="text-[11px] font-normal text-slate-600 ml-1">
-                                ({catItems.length} item{catItems.length !== catTotalItems.length ? ` dari total ${catTotalItems.length}` : ''})
+                                ({catFilteredCount} item{catFilteredCount !== catTotalUnits.length ? ` dari total ${catTotalUnits.length}` : ''})
                               </span>
                             </button>
 
@@ -1965,7 +1879,7 @@ export const OpnameVerificationTable: React.FC<OpnameVerificationTableProps> = (
                                 </div>
                               )}
                               <span className="font-mono text-emerald-800 font-semibold">
-                                Terverifikasi: {catVerifiedCount} / {catTotalItems.length}
+                                Terverifikasi: {catVerifiedCount} / {catTotalUnits.length}
                               </span>
                             </div>
                           </div>
@@ -3090,13 +3004,18 @@ export const OpnameVerificationTable: React.FC<OpnameVerificationTableProps> = (
                 </button>
                 {existingVendors.map((v) => {
                   const isSelected = bapoSelectedVendor.toLowerCase() === v.toLowerCase();
-                  const count = workItems.filter((w) => {
-                    const res = getResolvedVendorInfo(w, workItems);
-                    return (
-                      (w.subcontractor || w.assignedTo || '').trim().toLowerCase() === v.toLowerCase() ||
-                      res.displayVendor?.toLowerCase() === v.toLowerCase() ||
-                      res.childVendors.some((cv) => cv.toLowerCase() === v.toLowerCase())
-                    );
+                  const targetVendor = v.toLowerCase();
+                  const count = countableUnits.filter((unit) => {
+                    const resolvedVendor = getUnitResolvedVendor(unit).toLowerCase();
+                    if (resolvedVendor === targetVendor) return true;
+                    return unit.constituents.some((c) => {
+                      const res = getResolvedVendorInfo(c, workItems);
+                      return (
+                        (c.subcontractor || c.assignedTo || '').trim().toLowerCase() === targetVendor ||
+                        res.displayVendor?.toLowerCase() === targetVendor ||
+                        res.childVendors.some((cv) => cv.toLowerCase() === targetVendor)
+                      );
+                    });
                   }).length;
                   return (
                     <button
@@ -3259,6 +3178,10 @@ export const OpnameVerificationTable: React.FC<OpnameVerificationTableProps> = (
                                 (item) => item.categoryId === cat.id || item.categoryId === cat.code
                               );
                               if (catItems.length === 0) return null;
+                              const catAllItems = workItems.filter(
+                                (item) => item.categoryId === cat.id || item.categoryId === cat.code
+                              );
+                              const catCountableCount = countWorkItems(catItems, catAllItems);
 
                               return (
                                 <React.Fragment key={cat.id}>
@@ -3270,7 +3193,7 @@ export const OpnameVerificationTable: React.FC<OpnameVerificationTableProps> = (
                                           KATEGORI {cat.code}. {cat.name}
                                         </span>
                                         <span className="text-[11px] font-normal text-slate-600 font-mono">
-                                          ({catItems.length} item pekerjaan)
+                                          ({catCountableCount} item pekerjaan)
                                         </span>
                                       </div>
                                     </td>

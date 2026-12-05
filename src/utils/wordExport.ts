@@ -1,5 +1,6 @@
 import { VesselSpec, ProjectSchedule, WorkCategory, WorkItem, Signatures, DefectSurvey } from '../types';
 import { TonnageCalculator } from './tonnageCalculator';
+import { getCountableWorkUnits, getMeasurableLeafItems, isUnitCompleted } from './workItemCounting';
 
 export type WordDocumentType = 'repair-list' | 'bap' | 'cost-proposal' | 'progress-report';
 
@@ -32,11 +33,14 @@ export async function exportShipyardWord(options: GenerateWordOptions): Promise<
 
   const surveys = options.surveys || options.defectSurveys || [];
 
-  const totalCost = workItems.reduce((sum, item) => sum + (item.totalPrice || 0), 0);
-  const totalWeightKg = workItems.reduce((sum, item) => sum + (item.weightKg || 0), 0);
+  const countableUnits = getCountableWorkUnits(workItems);
+  const measurableLeaves = getMeasurableLeafItems(workItems);
+  const totalItemsCount = countableUnits.length;
+  const totalCost = measurableLeaves.reduce((sum, item) => sum + (item.totalPrice || 0), 0);
+  const totalWeightKg = measurableLeaves.reduce((sum, item) => sum + (item.weightKg || 0), 0);
   const totalWeightTon = totalWeightKg / 1000;
-  const completedCount = workItems.filter(i => i.isCompleted || (i.progressPercent || 0) >= 100).length;
-  const overallProgress = workItems.length > 0 ? Math.round((completedCount / workItems.length) * 100) : 0;
+  const completedCount = countableUnits.filter(isUnitCompleted).length;
+  const overallProgress = totalItemsCount > 0 ? Math.round((completedCount / totalItemsCount) * 100) : 0;
 
   const todayStr = new Date().toLocaleDateString('id-ID', {
     day: 'numeric',
@@ -273,7 +277,7 @@ export async function exportShipyardWord(options: GenerateWordOptions): Promise<
                 <tr><td style="width: 42%; color: #64748b;">Posisi Graving/Slip</td><td>: <strong>${schedule.dockingPosition || 'Slipway 01'}</strong></td></tr>
                 <tr><td style="color: #64748b;">Periode Docking</td><td>: ${schedule.dockingDate} s/d ${schedule.undockingDate}</td></tr>
                 <tr><td style="color: #64748b;">Durasi Pekerjaan</td><td>: <strong>${schedule.dockingDurationDays || 25} Hari Kalender</strong></td></tr>
-                <tr><td style="color: #64748b;">Total Item Pekerjaan</td><td>: ${workItems.length} Pekerjaan</td></tr>
+                <tr><td style="color: #64748b;">Total Item Pekerjaan</td><td>: ${totalItemsCount} Pekerjaan</td></tr>
                 <tr><td style="color: #64748b;">Total Estimasi Tonase</td><td>: <strong>${totalWeightTon.toFixed(2)} Ton (${totalWeightKg.toFixed(0)} kg)</strong></td></tr>
                 ${includePrices ? `<tr><td style="color: #64748b;">Total Nilai RAB</td><td>: <strong style="color: #047857;">Rp ${totalCost.toLocaleString('id-ID')}</strong></td></tr>` : ''}
               </table>

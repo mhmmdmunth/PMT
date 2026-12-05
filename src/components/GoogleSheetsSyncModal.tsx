@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   X,
   FileSpreadsheet,
@@ -11,36 +11,39 @@ import {
   ArrowDownToLine,
   ArrowUpFromLine,
   Database,
-  Layers,
   Sparkles,
   Lock,
   LogOut,
-  Sliders,
   Check,
   Eye,
+  FolderSearch,
 } from 'lucide-react';
-import { WorkCategory, WorkItem, VesselSpec } from '../types';
+import { WorkCategory, WorkItem, VesselSpec, ProjectSchedule } from '../types';
+import { countWorkItems } from '../utils/workItemCounting';
 import {
   googleSignIn,
   googleSignOut,
   initGoogleAuth,
   getGoogleAccessToken,
+  hasGoogleAccessToken,
   getCachedGoogleUser,
 } from '../services/googleAuthService';
 import {
   googleSheetsService,
   LinkedSpreadsheet,
+  DriveSpreadsheetItem,
+  getSafeGoogleSheetUrl,
 } from '../services/googleSheetsService';
-import { exportShipyardExcel } from '../utils/excelExport';
-import { DEFAULT_SCHEDULE, DEFAULT_SIGNATURES } from '../data/shipyardSeedData';
 import { User } from 'firebase/auth';
 
 interface GoogleSheetsSyncModalProps {
   isOpen: boolean;
   onClose: () => void;
   vessel: VesselSpec;
+  schedule?: ProjectSchedule;
   categories: WorkCategory[];
   workItems: WorkItem[];
+  opnameItems?: WorkItem[];
   projectId?: string;
   onApplyImportedItems: (items: WorkItem[], mode: 'replace' | 'append') => void;
   onShowToast?: (msg: string) => void;
@@ -50,24 +53,40 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
   isOpen,
   onClose,
   vessel,
+  schedule,
   categories,
   workItems,
+  opnameItems,
   projectId = 'proj-f049',
   onApplyImportedItems,
   onShowToast,
 }) => {
   const [googleUser, setGoogleUser] = useState<User | null>(getCachedGoogleUser());
+  const [hasActiveToken, setHasActiveToken] = useState<boolean>(hasGoogleAccessToken());
   const [isAuthLoading, setIsAuthLoading] = useState(false);
+
   const [linkedSheet, setLinkedSheet] = useState<LinkedSpreadsheet | null>(null);
   const [sheetUrlInput, setSheetUrlInput] = useState('');
-  
+  const [availableSheets, setAvailableSheets] = useState<string[]>([]);
+  const [isLoadingTabs, setIsLoadingTabs] = useState(false);
+
+  // Google Drive Spreadsheet Picker
+  const [driveSpreadsheets, setDriveSpreadsheets] = useState<DriveSpreadsheetItem[]>([]);
+  const [isLoadingDriveSheets, setIsLoadingDriveSheets] = useState(false);
+  const [showDrivePicker, setShowDrivePicker] = useState(false);
+
+  // Live Sheet Preview
+  const [showPreview, setShowPreview] = useState(false);
+  const [previewRows, setPreviewRows] = useState<string[][]>([]);
+  const [isLoadingPreview, setIsLoadingPreview] = useState(false);
+
   const [isCreatingSheet, setIsCreatingSheet] = useState(false);
   const [isPulling, setIsPulling] = useState(false);
   const [isPushing, setIsPushing] = useState(false);
   const [syncStatusMsg, setSyncStatusMsg] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // Pull Preview State
+  // Pull Preview & Confirmation State
   const [pulledResult, setPulledResult] = useState<{
     items: WorkItem[];
     sheetTitle: string;
@@ -78,29 +97,73 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
   const [showConfirmModal, setShowConfirmModal] = useState<'pull' | 'push' | null>(null);
   const [importMode, setImportMode] = useState<'replace' | 'append'>('replace');
 
-  // Load linked sheet on open & listen to auth
+  const refreshMetadataForLinked = useCallback(
+    async (linked: LinkedSpreadsheet) => {
+      if (!hasGoogleAccessToken()) return;
+      setIsLoadingTabs(true);
+      try {
+        const meta = await googleSheetsService.fetchSpreadsheetMetadata(linked.spreadsheetId);
+        const tabNames = meta.sheets.map((s) => s.title);
+        setAvailableSheets(tabNames);
+        const activeTabName =
+          linked.sheetName && tabNames.includes(linked.sheetName)
+            ? linked.sheetName
+            : tabNames[0] || linked.sheetName;
+        const updated: LinkedSpreadsheet = {
+          ...linked,
+          title: meta.documentTitle || linked.title,
+          sheetName: activeTabName,
+          availableSheets: tabNames,
+          spreadsheetUrl: meta.spreadsheetUrl,
+        };
+        googleSheetsService.saveLinkedSpreadsheet(projectId, updated);
+        setLinkedSheet(updated);
+      } catch {
+        // Non-fatal; keep existing linked metadata
+      } finally {
+        setIsLoadingTabs(false);
+      }
+    },
+    [projectId]
+  );
+
   useEffect(() => {
     if (isOpen) {
       const saved = googleSheetsService.getLinkedSpreadsheet(projectId);
       setLinkedSheet(saved);
+      setAvailableSheets(saved?.availableSheets || (saved?.sheetName ? [saved.sheetName] : []));
       if (saved) {
         setSheetUrlInput(saved.spreadsheetUrl);
+        refreshMetadataForLinked(saved);
       }
       setGoogleUser(getCachedGoogleUser());
+      setHasActiveToken(hasGoogleAccessToken());
       setSyncStatusMsg(null);
       setErrorMessage(null);
       setPulledResult(null);
+      setShowPreview(false);
+      setPreviewRows([]);
     }
-  }, [isOpen, projectId]);
+  }, [isOpen, projectId, refreshMetadataForLinked]);
 
   useEffect(() => {
-    const unsub = initGoogleAuth((user) => {
+    const unsub = initGoogleAuth((user, token) => {
       setGoogleUser(user);
+      setHasActiveToken(Boolean(token));
     });
     return () => unsub();
   }, []);
 
   if (!isOpen) return null;
+
+  const ensureAuthorized = async (): Promise<boolean> => {
+    const token = await getGoogleAccessToken();
+    if (token) {
+      setHasActiveToken(true);
+      return true;
+    }
+    return await handleGoogleLogin();
+  };
 
   const handleGoogleLogin = async (): Promise<boolean> => {
     setIsAuthLoading(true);
@@ -109,17 +172,19 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
       const res = await googleSignIn();
       if (res) {
         setGoogleUser(res.user);
-        onShowToast?.('Berhasil terhubung dengan Google Workspace!');
+        setHasActiveToken(true);
+        onShowToast?.('Berhasil terhubung ke Google Sheets & Google Drive!');
+        if (linkedSheet) {
+          refreshMetadataForLinked(linkedSheet);
+        }
         return true;
-      } else {
-        // User closed or cancelled popup
-        return false;
       }
+      return false;
     } catch (e: any) {
       if (e?.code === 'auth/popup-blocked') {
-        setErrorMessage('Jendela login Google diblokir oleh browser. Silakan izinkan pop-up untuk situs ini.');
+        setErrorMessage('Jendela login Google diblokir browser. Izinkan pop-up untuk situs ini lalu coba lagi.');
       } else {
-        setErrorMessage(e.message || 'Gagal login dengan akun Google.');
+        setErrorMessage(e?.message || 'Gagal menghubungkan akun Google.');
       }
       return false;
     } finally {
@@ -131,9 +196,29 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
     try {
       await googleSignOut();
       setGoogleUser(null);
-      onShowToast?.('Telah keluar dari akun Google.');
+      setHasActiveToken(false);
+      setDriveSpreadsheets([]);
+      setShowDrivePicker(false);
+      onShowToast?.('Sesi Google telah ditutup.');
     } catch (e: any) {
       console.error('Logout error', e);
+    }
+  };
+
+  const handleLoadDriveSpreadsheets = async () => {
+    setErrorMessage(null);
+    const ok = await ensureAuthorized();
+    if (!ok) return;
+
+    setShowDrivePicker(true);
+    setIsLoadingDriveSheets(true);
+    try {
+      const list = await googleSheetsService.listUserSpreadsheets(20);
+      setDriveSpreadsheets(list);
+    } catch (e: any) {
+      setErrorMessage(e?.message || 'Gagal memuat daftar Google Sheets dari Drive.');
+    } finally {
+      setIsLoadingDriveSheets(false);
     }
   };
 
@@ -141,38 +226,59 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
     setErrorMessage(null);
     setSyncStatusMsg(null);
 
-    // Verify or prompt login first
-    let token = await getGoogleAccessToken();
-    if (!token || !googleUser) {
-      const loginSuccess = await handleGoogleLogin();
-      if (!loginSuccess) {
-        // Stop if user did not log in
-        return;
-      }
-      token = await getGoogleAccessToken();
-      if (!token) {
-        setErrorMessage('Silakan selesaikan login Google untuk membuat spreadsheet.');
-        return;
-      }
-    }
+    const ok = await ensureAuthorized();
+    if (!ok) return;
 
     setIsCreatingSheet(true);
     try {
       const newLinked = await googleSheetsService.createRepairListSpreadsheet(
         vessel,
         categories,
-        workItems
+        workItems,
+        schedule,
+        opnameItems
       );
       googleSheetsService.saveLinkedSpreadsheet(projectId, newLinked);
       setLinkedSheet(newLinked);
+      setAvailableSheets(newLinked.availableSheets || [newLinked.sheetName]);
       setSheetUrlInput(newLinked.spreadsheetUrl);
-      setSyncStatusMsg('Google Spreadsheet baru berhasil dibuat dan diformat otomatis!');
-      onShowToast?.('Spreadsheet baru siap dikelola online!');
+      setSyncStatusMsg(
+        'Google Spreadsheet baru berhasil dibuat lengkap dengan formula tonase, RAB, dan ringkasan kapal!'
+      );
+      onShowToast?.('Google Spreadsheet siap diedit langsung secara online!');
     } catch (e: any) {
       console.error('Create Sheet Failed', e);
-      setErrorMessage(e.message || 'Gagal membuat Google Spreadsheet.');
+      setErrorMessage(e?.message || 'Gagal membuat Google Spreadsheet.');
     } finally {
       setIsCreatingSheet(false);
+    }
+  };
+
+  const linkSpreadsheetById = async (spreadsheetId: string, preferredUrl?: string) => {
+    setErrorMessage(null);
+    setSyncStatusMsg(null);
+    try {
+      const { documentTitle, sheetTitle, availableSheets: tabs } =
+        await googleSheetsService.fetchSpreadsheetRawData(spreadsheetId);
+      const sheetList = tabs.length > 0 ? tabs : [sheetTitle];
+      const linked: LinkedSpreadsheet = {
+        spreadsheetId,
+        spreadsheetUrl: getSafeGoogleSheetUrl(spreadsheetId, preferredUrl),
+        title: documentTitle || sheetTitle || `Spreadsheet (${spreadsheetId.slice(0, 8)})`,
+        sheetName: sheetTitle,
+        availableSheets: sheetList,
+        lastSyncedAt: new Date().toISOString(),
+      };
+      googleSheetsService.saveLinkedSpreadsheet(projectId, linked);
+      setLinkedSheet(linked);
+      setAvailableSheets(sheetList);
+      setSheetUrlInput(linked.spreadsheetUrl);
+      setShowDrivePicker(false);
+      setSyncStatusMsg(`Spreadsheet "${linked.title}" berhasil ditautkan.`);
+      onShowToast?.('Spreadsheet berhasil ditautkan!');
+    } catch (e: any) {
+      console.error('Link sheet failed', e);
+      setErrorMessage(e?.message || 'Gagal mengakses Google Spreadsheet yang dipilih.');
     }
   };
 
@@ -183,25 +289,42 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
       setErrorMessage('URL atau ID Google Spreadsheet tidak valid.');
       return;
     }
+    await linkSpreadsheetById(parsedId, sheetUrlInput.includes('http') ? sheetUrlInput : undefined);
+  };
 
+  const handleChangeSelectedTab = (newTab: string) => {
+    if (!linkedSheet) return;
+    const updated: LinkedSpreadsheet = { ...linkedSheet, sheetName: newTab };
+    googleSheetsService.saveLinkedSpreadsheet(projectId, updated);
+    setLinkedSheet(updated);
+    setPreviewRows([]);
+    setSyncStatusMsg(`Tab aktif diubah ke "${newTab}".`);
+  };
+
+  const handleLoadLivePreview = async () => {
+    if (!linkedSheet) return;
+    setIsLoadingPreview(true);
+    setErrorMessage(null);
     try {
-      const { sheetTitle } = await googleSheetsService.fetchSpreadsheetRawData(parsedId);
-      const linked: LinkedSpreadsheet = {
-        spreadsheetId: parsedId,
-        spreadsheetUrl: sheetUrlInput.includes('http')
-          ? sheetUrlInput
-          : `https://docs.google.com/spreadsheets/d/${parsedId}/edit`,
-        title: sheetTitle || `Repair List Sheet (${parsedId.substring(0, 8)})`,
-        sheetName: sheetTitle || 'Sheet1',
-        lastSyncedAt: new Date().toISOString(),
-      };
-      googleSheetsService.saveLinkedSpreadsheet(projectId, linked);
-      setLinkedSheet(linked);
-      setSyncStatusMsg('Spreadsheet berhasil ditautkan ke proyek ini.');
-      onShowToast?.('Spreadsheet berhasil ditautkan!');
+      const { rows, availableSheets: tabs, documentTitle } =
+        await googleSheetsService.fetchSpreadsheetRawData(
+          linkedSheet.spreadsheetId,
+          linkedSheet.sheetName
+        );
+      setPreviewRows(rows.slice(0, 25));
+      if (tabs.length > 0) {
+        setAvailableSheets(tabs);
+      }
+      if (documentTitle && documentTitle !== linkedSheet.title) {
+        const updated = { ...linkedSheet, title: documentTitle, availableSheets: tabs };
+        googleSheetsService.saveLinkedSpreadsheet(projectId, updated);
+        setLinkedSheet(updated);
+      }
+      setShowPreview(true);
     } catch (e: any) {
-      console.error('Link sheet failed', e);
-      setErrorMessage(e.message || 'Gagal mengakses Google Spreadsheet yang ditautkan.');
+      setErrorMessage(e?.message || 'Gagal memuat pratinjau Google Sheets.');
+    } finally {
+      setIsLoadingPreview(false);
     }
   };
 
@@ -209,7 +332,10 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
     googleSheetsService.unlinkSpreadsheet(projectId);
     setLinkedSheet(null);
     setSheetUrlInput('');
+    setAvailableSheets([]);
     setPulledResult(null);
+    setPreviewRows([]);
+    setShowPreview(false);
     setSyncStatusMsg('Tautan Google Spreadsheet telah dilepas.');
   };
 
@@ -218,15 +344,25 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
     setIsPulling(true);
     setErrorMessage(null);
     try {
-      const { parseResult, sheetTitle } = await googleSheetsService.pullAndParseWorkItems(
-        linkedSheet.spreadsheetId,
-        projectId,
-        categories,
-        linkedSheet.sheetName
-      );
+      const { parseResult, sheetTitle, documentTitle, availableSheets: tabs } =
+        await googleSheetsService.pullAndParseWorkItems(
+          linkedSheet.spreadsheetId,
+          projectId,
+          categories,
+          linkedSheet.sheetName
+        );
 
       if (!parseResult.success) {
         throw new Error(parseResult.errors.join('\n'));
+      }
+
+      if (tabs.length > 0) {
+        setAvailableSheets(tabs);
+      }
+      if (documentTitle && linkedSheet.title !== documentTitle) {
+        const updated = { ...linkedSheet, title: documentTitle, availableSheets: tabs };
+        googleSheetsService.saveLinkedSpreadsheet(projectId, updated);
+        setLinkedSheet(updated);
       }
 
       setPulledResult({
@@ -237,23 +373,21 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
         areaCount: parseResult.summary.areaHeadersCount,
       });
 
-      // Show confirmation dialog before mutating local DB as mandated by Workspace skill
       setShowConfirmModal('pull');
     } catch (e: any) {
       console.error('Pull failed', e);
-      setErrorMessage(e.message || 'Gagal menarik data dari Google Sheets.');
+      setErrorMessage(e?.message || 'Gagal menarik data dari Google Sheets.');
     } finally {
       setIsPulling(false);
     }
   };
 
   const handleConfirmPull = () => {
-    if (!pulledResult) return;
+    if (!pulledResult || !linkedSheet) return;
     onApplyImportedItems(pulledResult.items, importMode);
-    
-    // Update last sync time
+
     const updated: LinkedSpreadsheet = {
-      ...linkedSheet!,
+      ...linkedSheet,
       lastSyncedAt: new Date().toISOString(),
       totalRows: pulledResult.items.length,
     };
@@ -263,13 +397,16 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
     setShowConfirmModal(null);
     setPulledResult(null);
     setSyncStatusMsg(
-      `Sukses! ${pulledResult.items.length} item pekerjaan berhasil diperbarui secara inline dari Google Sheets.`
+      `Sukses! ${countWorkItems(pulledResult.items)} item pekerjaan (${pulledResult.items.length} baris) berhasil disinkronkan dari Google Sheets.`
     );
-    onShowToast?.('Tabel Repair List berhasil disinkronkan!');
+    onShowToast?.('Data Repair List berhasil diperbarui dari Google Sheets!');
   };
 
-  const handleStartPush = () => {
+  const handleStartPush = async () => {
     if (!linkedSheet) return;
+    setErrorMessage(null);
+    const ok = await ensureAuthorized();
+    if (!ok) return;
     setShowConfirmModal('push');
   };
 
@@ -283,30 +420,38 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
         linkedSheet.spreadsheetId,
         linkedSheet.sheetName,
         categories,
-        workItems
+        workItems,
+        vessel
       );
 
       const updated: LinkedSpreadsheet = {
         ...linkedSheet,
+        sheetName: res.targetSheetName,
         lastSyncedAt: new Date().toISOString(),
         totalRows: workItems.length,
       };
       googleSheetsService.saveLinkedSpreadsheet(projectId, updated);
       setLinkedSheet(updated);
 
-      setSyncStatusMsg(`Berhasil mengirim seluruh baris (${workItems.length} item) ke Google Sheets!`);
-      onShowToast?.('Pembaruan data berhasil dikirim ke Google Sheets!');
+      setSyncStatusMsg(
+        `Berhasil mengirim ${countWorkItems(workItems)} item pekerjaan (${workItems.length} baris) ke tab "${res.targetSheetName}" di Google Sheets!`
+      );
+      onShowToast?.('Data aplikasi berhasil dikirim ke Google Sheets!');
     } catch (e: any) {
       console.error('Push failed', e);
-      setErrorMessage(e.message || 'Gagal mengirim data ke Google Sheets.');
+      setErrorMessage(e?.message || 'Gagal mengirim data ke Google Sheets.');
     } finally {
       setIsPushing(false);
     }
   };
 
+  const safeSheetHref = linkedSheet
+    ? getSafeGoogleSheetUrl(linkedSheet.spreadsheetId, linkedSheet.spreadsheetUrl)
+    : '#';
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden border border-slate-200 flex flex-col max-h-[90vh]">
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-3xl overflow-hidden border border-slate-200 flex flex-col max-h-[92vh]">
         {/* Header */}
         <div className="p-4 sm:p-5 bg-[#03442C] text-white flex items-center justify-between border-b-2 border-emerald-950">
           <div className="flex items-center gap-2.5">
@@ -315,13 +460,13 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
             </div>
             <div>
               <h2 className="text-base sm:text-lg font-bold text-white leading-tight flex items-center gap-2">
-                <span>Google Sheets Live Sync &amp; Inline Maintain</span>
+                <span>Google Sheets Live Sync</span>
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-950 border border-emerald-700 font-mono text-emerald-200">
-                  Two-Way Sync
+                  Two-Way Edit
                 </span>
               </h2>
               <p className="text-xs text-emerald-100/90 mt-0.5">
-                Kelola repair list secara kolaboratif di Google Spreadsheet &amp; sinkronkan pembaruan inline ke aplikasi.
+                Edit repair list &amp; RAB langsung di Google Spreadsheet lalu sinkronkan dua arah ke aplikasi &amp; cloud.
               </p>
             </div>
           </div>
@@ -340,40 +485,46 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
                 <Lock className="w-3.5 h-3.5 text-slate-500" />
-                1. Status Akun Google Workspace
+                1. Koneksi Akun Google Cloud / Workspace
               </span>
-              {googleUser ? (
+              {googleUser && hasActiveToken ? (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 text-[11px] font-semibold">
                   <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                  Terhubung
+                  Terhubung &amp; Siap Edit
+                </span>
+              ) : googleUser ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 text-[11px] font-semibold">
+                  Perlu Otorisasi Ulang Sesi
                 </span>
               ) : (
-                <span className="text-[11px] text-slate-500">Belum login</span>
+                <span className="text-[11px] text-slate-500">Belum terhubung</span>
               )}
             </div>
 
-            {googleUser ? (
+            {googleUser && hasActiveToken ? (
               <div className="flex items-center justify-between gap-3 bg-white p-3 rounded-lg border border-slate-200">
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-3 min-w-0">
                   {googleUser.photoURL ? (
                     <img
                       src={googleUser.photoURL}
                       alt={googleUser.displayName || 'Google User'}
-                      className="w-9 h-9 rounded-full border border-slate-200"
+                      className="w-9 h-9 rounded-full border border-slate-200 shrink-0"
                     />
                   ) : (
-                    <div className="w-9 h-9 rounded-full bg-emerald-700 text-white font-bold flex items-center justify-center text-xs">
+                    <div className="w-9 h-9 rounded-full bg-emerald-700 text-white font-bold flex items-center justify-center text-xs shrink-0">
                       {googleUser.email?.substring(0, 2).toUpperCase() || 'G'}
                     </div>
                   )}
-                  <div>
-                    <div className="text-xs font-bold text-slate-900">{googleUser.displayName || 'Pengguna Google'}</div>
-                    <div className="text-[11px] text-slate-500 font-mono">{googleUser.email}</div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-900 truncate">
+                      {googleUser.displayName || 'Pengguna Google'}
+                    </div>
+                    <div className="text-[11px] text-slate-500 font-mono truncate">{googleUser.email}</div>
                   </div>
                 </div>
                 <button
                   onClick={handleGoogleLogout}
-                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-600 text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors"
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-600 text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors shrink-0"
                 >
                   <LogOut className="w-3.5 h-3.5 text-slate-400" />
                   <span>Keluar</span>
@@ -382,21 +533,28 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
             ) : (
               <div className="bg-white p-3.5 rounded-lg border border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3">
                 <p className="text-xs text-slate-600 text-center sm:text-left">
-                  Hubungkan akun Google Anda untuk membaca, membuat, dan memperbarui Google Sheets secara instan.
+                  {googleUser
+                    ? `Sesi browser untuk ${googleUser.email} perlu izin akses baru agar dapat membuat dan memperbarui Google Sheets.`
+                    : 'Hubungkan akun Google Anda untuk membuat, membuka, mengedit, dan menyinkronkan Google Sheets secara langsung.'}
                 </p>
-                {/* Official Material Google Sign-In Button */}
                 <button
                   onClick={handleGoogleLogin}
                   disabled={isAuthLoading}
                   className="px-4 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 rounded-xl shadow-xs font-semibold text-xs inline-flex items-center gap-2 transition-all cursor-pointer shrink-0"
                 >
                   <svg className="w-4 h-4" viewBox="0 0 48 48">
-                    <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/>
-                    <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/>
-                    <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/>
-                    <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/>
+                    <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+                    <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+                    <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+                    <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
                   </svg>
-                  <span>{isAuthLoading ? 'Menghubungkan...' : 'Sign in with Google'}</span>
+                  <span>
+                    {isAuthLoading
+                      ? 'Menghubungkan...'
+                      : googleUser
+                      ? 'Hubungkan Ulang Google'
+                      : 'Sign in with Google'}
+                  </span>
                 </button>
               </div>
             )}
@@ -407,13 +565,12 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center gap-1.5">
                 <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
-                2. Spreadsheet Terhubung
+                2. Google Spreadsheet Proyek
               </span>
               {linkedSheet && (
                 <button
                   onClick={handleUnlink}
                   className="text-slate-400 hover:text-rose-600 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition-colors"
-                  title="Lepaskan tautan spreadsheet ini"
                 >
                   <Unlink className="w-3 h-3" />
                   <span>Putuskan Tautan</span>
@@ -423,56 +580,135 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
 
             {linkedSheet ? (
               <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200/80 space-y-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
+                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                  <div className="space-y-1 min-w-0">
                     <h3 className="text-xs sm:text-sm font-bold text-emerald-950 flex items-center gap-1.5">
-                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                      <span>{linkedSheet.title}</span>
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                      <span className="truncate">{linkedSheet.title}</span>
                     </h3>
-                    <p className="text-[11px] text-emerald-800/80 mt-0.5 font-mono">
-                      Sheet: <strong className="text-emerald-900">{linkedSheet.sheetName}</strong> &bull; ID:{' '}
-                      {linkedSheet.spreadsheetId.substring(0, 16)}...
-                    </p>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-emerald-800">
+                      <span className="font-mono">Tab Sheet:</span>
+                      {availableSheets.length > 1 ? (
+                        <select
+                          value={linkedSheet.sheetName}
+                          onChange={(e) => handleChangeSelectedTab(e.target.value)}
+                          disabled={isLoadingTabs}
+                          className="px-2 py-0.5 rounded-md bg-white border border-emerald-300 text-emerald-950 font-semibold text-[11px] focus:outline-hidden focus:ring-1 focus:ring-emerald-600"
+                        >
+                          {availableSheets.map((tab) => (
+                            <option key={tab} value={tab}>
+                              {tab}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <strong className="text-emerald-950 font-mono">{linkedSheet.sheetName}</strong>
+                      )}
+                    </div>
                     {linkedSheet.lastSyncedAt && (
-                      <p className="text-[10px] text-slate-500 mt-1">
+                      <p className="text-[10px] text-slate-500">
                         Terakhir sinkron: {new Date(linkedSheet.lastSyncedAt).toLocaleString('id-ID')}
                       </p>
                     )}
                   </div>
-                  <a
-                    href={linkedSheet.spreadsheetUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-xs font-bold shadow-xs inline-flex items-center gap-1.5 shrink-0 transition-colors"
-                  >
-                    <span>Buka Sheet</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleLoadLivePreview}
+                      disabled={isLoadingPreview}
+                      className="px-2.5 py-1.5 bg-white hover:bg-emerald-100 text-emerald-900 border border-emerald-300 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <Eye className={`w-3.5 h-3.5 ${isLoadingPreview ? 'animate-spin' : ''}`} />
+                      <span>{isLoadingPreview ? 'Memuat...' : 'Pratinjau'}</span>
+                    </button>
+
+                    <a
+                      href={safeSheetHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-xs font-bold shadow-xs inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      <span>Edit di Google Sheets</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </div>
                 </div>
 
-                {/* Inline Action Sync Buttons */}
+                {/* Live Preview Table */}
+                {showPreview && previewRows.length > 0 && (
+                  <div className="bg-white border border-emerald-200 rounded-lg overflow-hidden">
+                    <div className="px-3 py-1.5 bg-emerald-900/5 border-b border-emerald-200 flex items-center justify-between text-[11px] font-semibold text-emerald-950">
+                      <span>Pratinjau Langsung dari Tab "{linkedSheet.sheetName}" (maks. 25 baris)</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowPreview(false)}
+                        className="text-slate-500 hover:text-slate-800 text-[10px] cursor-pointer"
+                      >
+                        Tutup Pratinjau
+                      </button>
+                    </div>
+                    <div className="max-h-52 overflow-auto">
+                      <table className="w-full text-[10px] border-collapse">
+                        <tbody>
+                          {previewRows.map((row, rIdx) => (
+                            <tr
+                              key={rIdx}
+                              className={
+                                rIdx === 3
+                                  ? 'bg-[#03442C] text-white font-bold'
+                                  : rIdx % 2 === 0
+                                  ? 'bg-white'
+                                  : 'bg-slate-50/70'
+                              }
+                            >
+                              {row.slice(0, 15).map((cell, cIdx) => (
+                                <td
+                                  key={cIdx}
+                                  className="px-2 py-1 border border-slate-200/70 whitespace-nowrap max-w-[180px] truncate"
+                                >
+                                  {cell}
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {/* Two-Way Sync Buttons */}
                 <div className="pt-2 border-t border-emerald-200/60 grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <button
                     onClick={handleStartPull}
                     disabled={isPulling || isPushing}
-                    className="p-2.5 rounded-xl bg-white hover:bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs font-bold shadow-2xs inline-flex items-center justify-center gap-2 transition-all cursor-pointer"
+                    className="p-2.5 rounded-xl bg-white hover:bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs font-bold shadow-2xs inline-flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
                   >
                     <ArrowDownToLine className={`w-4 h-4 text-emerald-700 ${isPulling ? 'animate-bounce' : ''}`} />
                     <div className="text-left">
-                      <div className="leading-tight">Tarik dari Google Sheets (Pull)</div>
-                      <div className="text-[10px] text-slate-500 font-normal">Update tabel aplikasi dari online</div>
+                      <div className="leading-tight">
+                        {isPulling ? 'Menarik Data...' : 'Tarik Editan dari Google Sheets (Pull)'}
+                      </div>
+                      <div className="text-[10px] text-slate-500 font-normal">
+                        Perbarui tabel aplikasi dari hasil edit spreadsheet
+                      </div>
                     </div>
                   </button>
 
                   <button
                     onClick={handleStartPush}
                     disabled={isPulling || isPushing}
-                    className="p-2.5 rounded-xl bg-white hover:bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs font-bold shadow-2xs inline-flex items-center justify-center gap-2 transition-all cursor-pointer"
+                    className="p-2.5 rounded-xl bg-white hover:bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs font-bold shadow-2xs inline-flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
                   >
                     <ArrowUpFromLine className={`w-4 h-4 text-emerald-700 ${isPushing ? 'animate-bounce' : ''}`} />
                     <div className="text-left">
-                      <div className="leading-tight">Kirim ke Google Sheets (Push)</div>
-                      <div className="text-[10px] text-slate-500 font-normal">Kirim perubahan lokal ke sheet</div>
+                      <div className="leading-tight">
+                        {isPushing ? 'Mengirim Data...' : 'Kirim Data ke Google Sheets (Push)'}
+                      </div>
+                      <div className="text-[10px] text-slate-500 font-normal">
+                        Simpan perubahan aplikasi ke tab Google Sheets
+                      </div>
                     </div>
                   </button>
                 </div>
@@ -483,20 +719,20 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
                 <div className="p-3.5 rounded-xl bg-emerald-50/50 border border-emerald-200 space-y-3">
                   <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
                     <div>
-                      <h4 className="text-xs font-bold text-emerald-950">Buat Google Spreadsheet Otomatis</h4>
+                      <h4 className="text-xs font-bold text-emerald-950">Buat Google Spreadsheet Baru</h4>
                       <p className="text-[11px] text-slate-600 mt-0.5">
-                        Membuat spreadsheet terformat lengkap dengan formula tonase, RAB, dan hirarki pekerjaan kapal {vessel.name}.
+                        Membuat workbook Google Sheets lengkap dengan formula tonase BKI, kalkulasi RAB, tab Ringkasan Kapal, dan Opname untuk {vessel.name}.
                       </p>
                     </div>
                     <button
                       onClick={handleCreateNewSpreadsheet}
                       disabled={isCreatingSheet}
-                      className="px-3.5 py-2 bg-[#03442C] hover:bg-[#04593A] text-white rounded-xl text-xs font-bold shadow-xs inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                      className="px-3.5 py-2 bg-[#03442C] hover:bg-[#04593A] text-white rounded-xl text-xs font-bold shadow-xs inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors disabled:opacity-50"
                     >
                       {isCreatingSheet ? (
                         <>
                           <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-300" />
-                          <span>Sedang Membuat...</span>
+                          <span>Membuat...</span>
                         </>
                       ) : (
                         <>
@@ -506,49 +742,57 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
                       )}
                     </button>
                   </div>
-
-                  <div className="pt-2 border-t border-emerald-200/60 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                    <span className="text-slate-500">Alternatif Web:</span>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await exportShipyardExcel({
-                            vessel,
-                            schedule: DEFAULT_SCHEDULE,
-                            categories,
-                            workItems,
-                            signatures: DEFAULT_SIGNATURES,
-                            includePrices: true,
-                          });
-                          onShowToast?.('File Excel berhasil diunduh. Unggah ke Google Drive untuk dibuka di Google Sheets.');
-                        }}
-                        className="px-2.5 py-1 bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-lg font-medium cursor-pointer transition-colors"
-                      >
-                        Download Excel Formatted
-                      </button>
-                      <a
-                        href="https://sheets.new"
-                        target="_blank"
-                        rel="noreferrer"
-                        className="px-2.5 py-1 bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-lg font-medium cursor-pointer inline-flex items-center gap-1 transition-colors"
-                      >
-                        <span>Buka sheets.new</span>
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
-                    </div>
-                  </div>
                 </div>
 
-                {/* Option B: Link Existing Sheet */}
-                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
-                  <h4 className="text-xs font-bold text-slate-800">Atau Tautkan Google Sheet yang Sudah Ada</h4>
+                {/* Option B: Pick from Google Drive or Paste URL */}
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="text-xs font-bold text-slate-800">
+                      Tautkan Google Spreadsheet yang Sudah Ada
+                    </h4>
+                    <button
+                      type="button"
+                      onClick={handleLoadDriveSpreadsheets}
+                      disabled={isLoadingDriveSheets}
+                      className="px-2.5 py-1 bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-300 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <FolderSearch className="w-3.5 h-3.5" />
+                      <span>{isLoadingDriveSheets ? 'Memuat Drive...' : 'Pilih dari Google Drive'}</span>
+                    </button>
+                  </div>
+
+                  {showDrivePicker && (
+                    <div className="bg-white border border-slate-200 rounded-lg max-h-40 overflow-y-auto divide-y divide-slate-100">
+                      {isLoadingDriveSheets ? (
+                        <div className="p-3 text-center text-xs text-slate-500">Memuat daftar spreadsheet...</div>
+                      ) : driveSpreadsheets.length === 0 ? (
+                        <div className="p-3 text-center text-xs text-slate-500">
+                          Belum ada Google Spreadsheet di Drive Anda.
+                        </div>
+                      ) : (
+                        driveSpreadsheets.map((item) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => linkSpreadsheetById(item.id, item.webViewLink)}
+                            className="w-full px-3 py-2 text-left hover:bg-emerald-50 flex items-center justify-between gap-2 text-xs cursor-pointer"
+                          >
+                            <span className="font-medium text-slate-800 truncate">{item.name}</span>
+                            <span className="text-[10px] text-emerald-700 font-semibold shrink-0">
+                              Pilih &rarr;
+                            </span>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  )}
+
                   <div className="flex gap-2">
                     <input
                       type="text"
                       value={sheetUrlInput}
                       onChange={(e) => setSheetUrlInput(e.target.value)}
-                      placeholder="Tempel URL atau ID Spreadsheet (contoh: https://docs.google.com/spreadsheets/d/...)"
+                      placeholder="Tempel URL atau ID Spreadsheet (https://docs.google.com/spreadsheets/d/...)"
                       className="flex-1 px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-emerald-500"
                     />
                     <button
@@ -584,7 +828,7 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
         <div className="p-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
           <div className="text-[11px] text-slate-500 flex items-center gap-1">
             <Database className="w-3.5 h-3.5 text-emerald-600" />
-            <span>SQLite Engine &bull; Validasi Tipe Data Aktif</span>
+            <span>Terhubung ke SQLite Lokal, Cloud Firestore &amp; Google Sheets API v4</span>
           </div>
           <button
             onClick={onClose}
@@ -595,7 +839,7 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
         </div>
       </div>
 
-      {/* Confirmation Modal for Workspace Mutating Actions (Mandatory as per Workspace Skill) */}
+      {/* Confirmation Modal for Workspace Mutating Actions */}
       {showConfirmModal && (
         <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-xs animate-in fade-in duration-150">
           <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden border border-slate-200 p-5 space-y-4">
@@ -606,13 +850,13 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
               <div>
                 <h3 className="text-sm font-bold text-slate-900">
                   {showConfirmModal === 'pull'
-                    ? 'Konfirmasi Pembaruan Inline dari Google Sheets'
+                    ? 'Konfirmasi Terapkan Editan Google Sheets'
                     : 'Konfirmasi Kirim Data ke Google Sheets'}
                 </h3>
                 <p className="text-xs text-slate-600 mt-1">
                   {showConfirmModal === 'pull'
-                    ? `Apakah Anda yakin ingin menerapkan ${pulledResult?.items.length || 0} item pekerjaan dari Google Sheet "${pulledResult?.sheetTitle}" ke database aplikasi?`
-                    : `Apakah Anda yakin ingin memperbarui Google Sheet "${linkedSheet?.title}" dengan ${workItems.length} item pekerjaan yang ada di aplikasi saat ini?`}
+                    ? `Apakah Anda yakin ingin menerapkan ${countWorkItems(pulledResult?.items || [])} item pekerjaan dari tab "${pulledResult?.sheetTitle}" ke database aplikasi?`
+                    : `Apakah Anda yakin ingin memperbarui tab "${linkedSheet?.sheetName}" di "${linkedSheet?.title}" dengan ${countWorkItems(workItems)} item pekerjaan dari aplikasi saat ini?`}
                 </p>
               </div>
             </div>
@@ -621,7 +865,7 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-2 text-xs">
                 <div className="font-bold text-slate-700">Ringkasan Data yang Ditarik:</div>
                 <div className="grid grid-cols-2 gap-2 text-[11px]">
-                  <div>Total Item: <strong>{pulledResult.items.length}</strong></div>
+                  <div>Total Item: <strong>{countWorkItems(pulledResult.items)}</strong></div>
                   <div>Area Header: <strong>{pulledResult.areaCount}</strong></div>
                   <div>Tonase: <strong>{(pulledResult.totalWeightKg / 1000).toFixed(2)} Ton</strong></div>
                   <div>Nilai RAB: <strong>Rp {pulledResult.totalCost.toLocaleString('id-ID')}</strong></div>

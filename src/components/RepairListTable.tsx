@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback, lazy, Suspense } from 'react';
 import {
   GripVertical,
   Plus,
@@ -34,8 +34,6 @@ import {
   Download,
 } from 'lucide-react';
 import { WorkCategory, WorkItem, VesselSpec, ProjectSchedule } from '../types';
-import { exportShipyardExcel, exportTemplate } from '../utils/excelExport';
-import { RepairListExcelImportModal } from './RepairListExcelImportModal';
 import {
   DndContext,
   closestCenter,
@@ -54,10 +52,9 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { TonnageCalculator, MaterialTypeDefinition } from '../utils/tonnageCalculator';
-import { MaterialCalculatorModal, CalculatedMaterialResult } from './MaterialCalculatorModal';
+import type { CalculatedMaterialResult } from './MaterialCalculatorModal';
 import { MaterialTypeSelector } from './MaterialTypeSelector';
-import { AuditLogModal } from './AuditLogModal';
-import { generateTsvTemplateString } from '../utils/fileImport';
+import { generateTsvTemplateString } from '../utils/tsvExport';
 import { evaluateExcelFormula, validateQtyInput, formatQty2Decimal } from '../utils/excelFormula';
 import { sqliteService } from '../services/sqliteService';
 import {
@@ -73,7 +70,23 @@ import { useSpreadsheetTable, REPAIR_COLUMNS } from '../hooks/useSpreadsheetTabl
 import { SpreadsheetToolbar } from './SpreadsheetToolbar';
 import { SpreadsheetContextMenu } from './SpreadsheetContextMenu';
 import { SpreadsheetCell } from './SpreadsheetCell';
-import { ShortcutsModal } from './ShortcutsModal';
+import {
+  countWorkItems,
+  getCountableWorkUnits,
+  getMeasurableLeafIdSet,
+  getMeasurableLeafItems,
+  isUnitCompleted,
+} from '../utils/workItemCounting';
+
+const RepairListExcelImportModal = lazy(() =>
+  import('./RepairListExcelImportModal').then((m) => ({ default: m.RepairListExcelImportModal }))
+);
+const AuditLogModal = lazy(() =>
+  import('./AuditLogModal').then((m) => ({ default: m.AuditLogModal }))
+);
+const ShortcutsModal = lazy(() =>
+  import('./ShortcutsModal').then((m) => ({ default: m.ShortcutsModal }))
+);
 
 interface DepartmentGroup {
   id: string;
@@ -114,6 +127,7 @@ interface RepairListTableProps {
     }
   ) => void;
   onNotify?: (msg: string) => void;
+  onOpenGoogleSheetsSync?: () => void;
 }
 
 export const RepairListTable: React.FC<RepairListTableProps> = React.memo(({
@@ -131,6 +145,7 @@ export const RepairListTable: React.FC<RepairListTableProps> = React.memo(({
   onExportExcel,
   onImportWorkItems,
   onNotify,
+  onOpenGoogleSheetsSync,
   sqliteService,
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
@@ -1839,13 +1854,21 @@ export const RepairListTable: React.FC<RepairListTableProps> = React.memo(({
     });
   }, [workItems, selectedDepartment, selectedCategory, selectedAreaId, searchQuery, categories]);
 
+  const measurableLeafIdSet = useMemo(() => getMeasurableLeafIdSet(workItems), [workItems]);
+
   const filteredTonnage = useMemo(() => {
-    return filteredWorkItems.reduce((acc, i) => acc + (i.weightKg || 0), 0);
-  }, [filteredWorkItems]);
+    return filteredWorkItems.reduce(
+      (acc, i) => acc + (measurableLeafIdSet.has(i.id) ? (i.weightKg || 0) : 0),
+      0
+    );
+  }, [filteredWorkItems, measurableLeafIdSet]);
 
   const filteredCost = useMemo(() => {
-    return filteredWorkItems.reduce((acc, i) => acc + (i.totalPrice || 0), 0);
-  }, [filteredWorkItems]);
+    return filteredWorkItems.reduce(
+      (acc, i) => acc + (measurableLeafIdSet.has(i.id) ? (i.totalPrice || 0) : 0),
+      0
+    );
+  }, [filteredWorkItems, measurableLeafIdSet]);
 
   const resetAllFilters = () => {
     setSelectedDepartment('all');
@@ -1874,18 +1897,20 @@ export const RepairListTable: React.FC<RepairListTableProps> = React.memo(({
     }
   };
 
-  const grandTotalTonnage = workItems.reduce((acc, i) => acc + (i.weightKg || 0), 0);
-  const grandTotalCost = workItems.reduce((acc, i) => acc + (i.totalPrice || 0), 0);
+  const measurableLeaves = useMemo(() => getMeasurableLeafItems(workItems), [workItems]);
+  const countableUnits = useMemo(() => getCountableWorkUnits(workItems), [workItems]);
 
-  // 1. Task Progress Metrics (Actionable Leaf items count)
-  const leafItems = workItems.filter(item => isLeafItem(item));
-  const completedLeafItems = leafItems.filter(item => Boolean(item.isCompleted));
-  const taskProgressPercent = leafItems.length > 0 
-    ? Math.round((completedLeafItems.length / leafItems.length) * 100) 
+  const grandTotalTonnage = measurableLeaves.reduce((acc, i) => acc + (i.weightKg || 0), 0);
+  const grandTotalCost = measurableLeaves.reduce((acc, i) => acc + (i.totalPrice || 0), 0);
+
+  // 1. Task Progress Metrics (Countable units based on Qty/Satuan hierarchy rules)
+  const completedUnitsCount = countableUnits.filter((unit) => isUnitCompleted(unit)).length;
+  const taskProgressPercent = countableUnits.length > 0
+    ? Math.round((completedUnitsCount / countableUnits.length) * 100)
     : 0;
 
   // 2. Tonnage Progress Metrics (Completed Tonnage weight over total Tonnage weight)
-  const itemsWithTonnage = workItems.filter(i => (i.weightKg || 0) > 0);
+  const itemsWithTonnage = measurableLeaves.filter(i => (i.weightKg || 0) > 0);
   const completedTonnage = itemsWithTonnage.reduce((acc, i) => {
     const completed = isItemCompleted(i);
     return acc + (completed ? (i.weightKg || 0) : 0);
@@ -1896,7 +1921,7 @@ export const RepairListTable: React.FC<RepairListTableProps> = React.memo(({
     : 0;
 
   // 3. Cost Progress Metrics (Completed Cost value over total Cost value)
-  const itemsWithCost = workItems.filter(i => (i.totalPrice || 0) > 0);
+  const itemsWithCost = measurableLeaves.filter(i => (i.totalPrice || 0) > 0);
   const completedCost = itemsWithCost.reduce((acc, i) => {
     const completed = isItemCompleted(i);
     return acc + (completed ? (i.totalPrice || 0) : 0);
@@ -2007,7 +2032,7 @@ export const RepairListTable: React.FC<RepairListTableProps> = React.memo(({
               Semua Kategori ({departmentCategories.length > 0 ? departmentCategories.length : categories.length})
             </option>
             {departmentCategories.map((cat) => {
-              const count = workItems.filter((i) => i.categoryId === cat.id).length;
+              const count = countWorkItems(workItems.filter((i) => i.categoryId === cat.id));
               return (
                 <option key={cat.id} value={cat.id}>
                   {cat.code}. {cat.name} ({count})
@@ -2143,11 +2168,12 @@ export const RepairListTable: React.FC<RepairListTableProps> = React.memo(({
 
           {/* Export Excel Button */}
           <button
-            onClick={() => {
+            onClick={async () => {
               if (onExportExcel) {
                 onExportExcel();
               } else {
-                exportShipyardExcel({
+                const { exportShipyardExcel } = await import('../utils/excelExport');
+                await exportShipyardExcel({
                   vessel: vessel || sqliteService.getVessel(),
                   schedule: schedule || sqliteService.getProjectSchedule(),
                   categories,
@@ -2172,7 +2198,10 @@ export const RepairListTable: React.FC<RepairListTableProps> = React.memo(({
 
           {/* Download Official Template Button */}
           <button
-            onClick={() => exportTemplate(categories, workItems, vessel?.name)}
+            onClick={async () => {
+              const { exportTemplate } = await import('../utils/excelExport');
+              await exportTemplate(categories, workItems, vessel?.name);
+            }}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 hover:border-slate-400 text-xs font-semibold rounded-lg shadow-2xs transition-colors shrink-0 min-h-[34px] cursor-pointer"
             title="Unduh Template Excel 15 Kolom Standar yang Selaras dengan Aplikasi"
           >
@@ -2267,6 +2296,7 @@ export const RepairListTable: React.FC<RepairListTableProps> = React.memo(({
         onDuplicateRow={(item) => duplicateRow(item)}
         onDeleteRow={(id) => onDeleteItem(id)}
         onOpenShortcutsModal={() => setIsShortcutsModalOpen(true)}
+        onOpenGoogleSheetsSync={onOpenGoogleSheetsSync}
         toastMessage={spreadsheet.toastMessage}
       />
 
@@ -2381,8 +2411,16 @@ export const RepairListTable: React.FC<RepairListTableProps> = React.memo(({
                   if (categoryItems.length === 0 && searchQuery.trim()) return null;
 
                 const isCollapsed = Boolean(collapsedCats[category.id]);
-                const catTonnage = categoryItems.reduce((a, b) => a + (b.weightKg || 0), 0);
-                const catCost = categoryItems.reduce((a, b) => a + (b.totalPrice || 0), 0);
+                const catAllItems = workItems.filter((i) => i.categoryId === category.id);
+                const catCountableCount = countWorkItems(categoryItems, catAllItems);
+                const catTonnage = categoryItems.reduce(
+                  (a, b) => a + (measurableLeafIdSet.has(b.id) ? (b.weightKg || 0) : 0),
+                  0
+                );
+                const catCost = categoryItems.reduce(
+                  (a, b) => a + (measurableLeafIdSet.has(b.id) ? (b.totalPrice || 0) : 0),
+                  0
+                );
 
                 const placeholderId = `wi-placeholder-${category.id}`;
 
@@ -2461,7 +2499,7 @@ export const RepairListTable: React.FC<RepairListTableProps> = React.memo(({
                                 {category.code}. {category.name.toUpperCase()}
                               </span>
                               <span className="text-[11px] font-semibold bg-emerald-950/80 border border-emerald-700/70 text-emerald-200 px-2 py-0.5 rounded-full ml-1">
-                                {categoryItems.length} item
+                                {catCountableCount} item
                               </span>
                             </button>
                           </div>
@@ -4824,15 +4862,19 @@ export const RepairListTable: React.FC<RepairListTableProps> = React.memo(({
       )}
 
       {/* Audit Log Modal */}
-      <AuditLogModal
-        isOpen={isAuditModalOpen}
-        onClose={() => {
-          setIsAuditModalOpen(false);
-          setAuditTargetWorkItemId(undefined);
-        }}
-        targetWorkItemId={auditTargetWorkItemId}
-        workItems={workItems}
-      />
+      {isAuditModalOpen && (
+        <Suspense fallback={null}>
+          <AuditLogModal
+            isOpen={isAuditModalOpen}
+            onClose={() => {
+              setIsAuditModalOpen(false);
+              setAuditTargetWorkItemId(undefined);
+            }}
+            targetWorkItemId={auditTargetWorkItemId}
+            workItems={workItems}
+          />
+        </Suspense>
+      )}
 
 
 
@@ -4878,30 +4920,38 @@ export const RepairListTable: React.FC<RepairListTableProps> = React.memo(({
       )}
 
       {/* Global Keyboard Shortcuts Cheat Sheet Modal */}
-      <ShortcutsModal
-        isOpen={isShortcutsModalOpen}
-        onClose={() => setIsShortcutsModalOpen(false)}
-      />
+      {isShortcutsModalOpen && (
+        <Suspense fallback={null}>
+          <ShortcutsModal
+            isOpen={isShortcutsModalOpen}
+            onClose={() => setIsShortcutsModalOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* Repair List Excel & Ship Specs Import Modal */}
-      <RepairListExcelImportModal
-        isOpen={isExcelImportModalOpen}
-        onClose={() => setIsExcelImportModalOpen(false)}
-        categories={categories}
-        workItems={workItems}
-        vessel={vessel}
-        schedule={schedule}
-        onImportWorkItems={(newItems, mode, extra) => {
-          if (onImportWorkItems) {
-            onImportWorkItems(newItems, mode, extra);
-          } else {
-            sqliteService.importWorkItems(newItems, mode);
-            if (extra?.vesselSpec) sqliteService.updateVessel(extra.vesselSpec);
-            if (extra?.projectSchedule) sqliteService.updateProjectSchedule(extra.projectSchedule);
-          }
-        }}
-        onNotify={onNotify || spreadsheet.showToast}
-      />
+      {isExcelImportModalOpen && (
+        <Suspense fallback={null}>
+          <RepairListExcelImportModal
+            isOpen={isExcelImportModalOpen}
+            onClose={() => setIsExcelImportModalOpen(false)}
+            categories={categories}
+            workItems={workItems}
+            vessel={vessel}
+            schedule={schedule}
+            onImportWorkItems={(newItems, mode, extra) => {
+              if (onImportWorkItems) {
+                onImportWorkItems(newItems, mode, extra);
+              } else {
+                sqliteService.importWorkItems(newItems, mode);
+                if (extra?.vesselSpec) sqliteService.updateVessel(extra.vesselSpec);
+                if (extra?.projectSchedule) sqliteService.updateProjectSchedule(extra.projectSchedule);
+              }
+            }}
+            onNotify={onNotify || spreadsheet.showToast}
+          />
+        </Suspense>
+      )}
     </div>
   );
 });

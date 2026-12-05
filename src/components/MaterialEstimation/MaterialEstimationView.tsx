@@ -47,6 +47,7 @@ import {
   calculateMaterialSummary,
 } from '../../services/materialEstimationService';
 import { MaterialEstimationModal } from './MaterialEstimationModal';
+import { getCountableWorkUnits } from '../../utils/workItemCounting';
 
 interface MaterialEstimationViewProps {
   projectId: string;
@@ -238,6 +239,15 @@ export const MaterialEstimationView: React.FC<MaterialEstimationViewProps> = ({
   const summary = useMemo(() => calculateMaterialSummary(materials), [materials]);
   const filteredSummary = useMemo(() => calculateMaterialSummary(filteredMaterials), [filteredMaterials]);
 
+  const countableUnits = useMemo(() => getCountableWorkUnits(workItems), [workItems]);
+  const repairItemsCount = countableUnits.length;
+  const linkedRepairItemsCount = useMemo(() => {
+    const linkedWorkIds = new Set(materials.map((m) => m.workItemId).filter(Boolean));
+    return countableUnits.filter(
+      (u) => linkedWorkIds.has(u.item.id) || u.constituents.some((c) => linkedWorkIds.has(c.id))
+    ).length;
+  }, [countableUnits, materials]);
+
   // Grouped items
   const groupedByCategory = useMemo(() => {
     const map = new Map<string, ProjectMaterialEstimate[]>();
@@ -307,7 +317,7 @@ export const MaterialEstimationView: React.FC<MaterialEstimationViewProps> = ({
 
             <p className="text-xs text-slate-300 mt-1 max-w-3xl leading-relaxed">
               Daftar kebutuhan material terperinci (Bill of Materials) yang dikalkulasi dan terhubung
-              langsung ke item pekerjaan di <strong>Repair List ({workItems.length} Pekerjaan)</strong>.
+              langsung ke item pekerjaan di <strong>Repair List ({repairItemsCount} Pekerjaan)</strong>.
               Membantu PPC &amp; Logistik merencanakan pengadaan baja, pipa, cat, elektroda &amp; outfitting.
             </p>
           </div>
@@ -381,7 +391,7 @@ export const MaterialEstimationView: React.FC<MaterialEstimationViewProps> = ({
           <div>
             <span className="text-[10px] text-slate-400 block uppercase">Item Repair List</span>
             <span className="font-semibold text-emerald-300 flex items-center gap-1 font-mono">
-              {workItems.length} Pekerjaan
+              {repairItemsCount} Pekerjaan
               {onNavigateToRepairList && (
                 <button
                   type="button"
@@ -396,7 +406,7 @@ export const MaterialEstimationView: React.FC<MaterialEstimationViewProps> = ({
           <div>
             <span className="text-[10px] text-slate-400 block uppercase">Item Terhubung Material</span>
             <span className="font-semibold text-slate-200 font-mono">
-              {summary.linkedWorkItemsCount} / {workItems.length} ({Math.round((summary.linkedWorkItemsCount / Math.max(1, workItems.length)) * 100)}%)
+              {linkedRepairItemsCount} / {repairItemsCount} ({Math.round((linkedRepairItemsCount / Math.max(1, repairItemsCount)) * 100)}%)
             </span>
           </div>
         </div>

@@ -2,6 +2,7 @@ import express from "express";
 import path from "path";
 import fs from "fs";
 import fsPromises from "fs/promises";
+import { registerAppScriptApi } from "./src/services/appsScriptBridge";
 
 async function startServer() {
   const app = express();
@@ -21,6 +22,9 @@ async function startServer() {
   app.get("/_ah/health", healthHandler);
   app.get("/livez", healthHandler);
   app.get("/readyz", healthHandler);
+
+  // Register Google Apps Script / Google Sheets API bridge
+  registerAppScriptApi(app);
 
   // Persistent server disk storage backup endpoints
   const storageFilePath = path.join(process.cwd(), ".data", "shipyard_persistent_storage.json");

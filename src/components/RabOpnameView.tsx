@@ -24,7 +24,14 @@ import {
   getEffectiveRepairQty,
   getItemPriceBasis,
 } from '../utils/rabHelpers';
-import { exportRabOpnameExcel, exportRabOpnamePdf } from '../utils/rabExport';
+import {
+  countWorkItems,
+  getCountableWorkUnits,
+  getMeasurableLeafIdSet,
+  getMeasurableLeafItems,
+  getUnitResolvedVendor,
+  isUnitOpnameVerified,
+} from '../utils/workItemCounting';
 
 interface RabOpnameViewProps {
   categories: WorkCategory[];
@@ -93,22 +100,25 @@ export const RabOpnameView: React.FC<RabOpnameViewProps> = ({
     return Array.from(set).sort();
   }, [opnameItems]);
 
+  const opnameUnits = useMemo(() => getCountableWorkUnits(opnameItems), [opnameItems]);
+  const opnameLeafIdSet = useMemo(() => getMeasurableLeafIdSet(opnameItems), [opnameItems]);
+  const opnameLeaves = useMemo(() => getMeasurableLeafItems(opnameItems), [opnameItems]);
+  const repairLeaves = useMemo(() => getMeasurableLeafItems(repairItems), [repairItems]);
+
   // Metrics & KPI computations
   const metrics = useMemo(() => {
     let activeBaseCost = 0;
     let verifiedBaseCost = 0;
     let repairBaselineCost = 0;
     let totalOpnameWeight = 0;
-    let verifiedCount = 0;
     let zeroPricedCount = 0;
 
-    opnameItems.forEach((item) => {
+    opnameLeaves.forEach((item) => {
       const opCost = calculateOpnameItemCost(item, { excludeRejected: true });
       const isVerified = item.opnameStatus === 'Terverifikasi' || (item.opnamePercent || 0) >= 100;
       activeBaseCost += opCost;
       if (isVerified) {
         verifiedBaseCost += opCost;
-        verifiedCount++;
       }
       totalOpnameWeight += getEffectiveOpnameWeightKg(item);
       if ((item.unitPrice || 0) <= 0 && (item.itemLevel === 3 || (!item.isAreaHeader && getEffectiveOpnameQty(item) > 0))) {
@@ -116,7 +126,10 @@ export const RabOpnameView: React.FC<RabOpnameViewProps> = ({
       }
     });
 
-    repairItems.forEach((r) => {
+    const verifiedCount = opnameUnits.filter(isUnitOpnameVerified).length;
+    const totalCountableItems = opnameUnits.length;
+
+    repairLeaves.forEach((r) => {
       repairBaselineCost += calculateRepairItemCost(r);
     });
 
@@ -132,13 +145,14 @@ export const RabOpnameView: React.FC<RabOpnameViewProps> = ({
       repairBaselineCost,
       totalOpnameWeight,
       verifiedCount,
+      totalCountableItems,
       zeroPricedCount,
       financials,
       verifiedFinancials,
       varianceBase,
       realizationPct,
     };
-  }, [opnameItems, repairItems, overheadPercent, ppnPercent, verifiedOnlyCost]);
+  }, [opnameUnits, opnameLeaves, repairLeaves, overheadPercent, ppnPercent, verifiedOnlyCost]);
 
   // Filtered items
   const filteredItems = useMemo(() => {
@@ -180,18 +194,21 @@ export const RabOpnameView: React.FC<RabOpnameViewProps> = ({
     return sortedCategories.map((cat) => {
       const catOpItems = opnameItems.filter((i) => i.categoryId === cat.id);
       const catRepItems = repairItems.filter((i) => i.categoryId === cat.id);
+      const catOpUnits = getCountableWorkUnits(catOpItems);
+      const catOpLeaves = getMeasurableLeafItems(catOpItems);
+      const catRepLeaves = getMeasurableLeafItems(catRepItems);
 
-      const opCost = catOpItems.reduce((sum, i) => {
+      const opCost = catOpLeaves.reduce((sum, i) => {
         if (verifiedOnlyCost && i.opnameStatus !== 'Terverifikasi' && (i.opnamePercent || 0) < 100) return sum;
         return sum + calculateOpnameItemCost(i, { excludeRejected: true });
       }, 0);
-      const repCost = catRepItems.reduce((sum, i) => sum + calculateRepairItemCost(i), 0);
-      const tonnage = catOpItems.reduce((sum, i) => sum + getEffectiveOpnameWeightKg(i), 0);
-      const verified = catOpItems.filter((i) => i.opnameStatus === 'Terverifikasi' || (i.opnamePercent || 0) >= 100).length;
+      const repCost = catRepLeaves.reduce((sum, i) => sum + calculateRepairItemCost(i), 0);
+      const tonnage = catOpLeaves.reduce((sum, i) => sum + getEffectiveOpnameWeightKg(i), 0);
+      const verified = catOpUnits.filter(isUnitOpnameVerified).length;
 
       return {
         category: cat,
-        itemsCount: catOpItems.length,
+        itemsCount: catOpUnits.length,
         verifiedCount: verified,
         tonnage,
         opnameCost: opCost,
@@ -203,20 +220,35 @@ export const RabOpnameView: React.FC<RabOpnameViewProps> = ({
 
   const vendorBreakdown = useMemo(() => {
     const map = new Map<string, { vendor: string; count: number; verifiedCount: number; baseCost: number; tonnage: number }>();
-    opnameItems.forEach((item) => {
-      if (verifiedOnlyCost && item.opnameStatus !== 'Terverifikasi' && (item.opnamePercent || 0) < 100) return;
-      const vendor = (item.subcontractor || item.assignedTo || '').trim() || 'Belum Ditentukan / In-House';
+    const itemById = new Map<string, WorkItem>();
+    opnameItems.forEach((i) => itemById.set(i.id, i));
+
+    opnameUnits.forEach((unit) => {
+      const verified = isUnitOpnameVerified(unit);
+      if (verifiedOnlyCost && !verified) return;
+      const vendor = getUnitResolvedVendor(unit) || 'Belum Ditentukan / In-House';
       const current = map.get(vendor) || { vendor, count: 0, verifiedCount: 0, baseCost: 0, tonnage: 0 };
       current.count += 1;
-      if (item.opnameStatus === 'Terverifikasi' || (item.opnamePercent || 0) >= 100) {
-        current.verifiedCount += 1;
+      if (verified) current.verifiedCount += 1;
+      map.set(vendor, current);
+    });
+
+    opnameLeaves.forEach((item) => {
+      if (verifiedOnlyCost && item.opnameStatus !== 'Terverifikasi' && (item.opnamePercent || 0) < 100) return;
+      let vendor = (item.subcontractor || item.assignedTo || '').trim();
+      if (!vendor && item.parentId) {
+        const parent = itemById.get(item.parentId);
+        vendor = (parent?.subcontractor || parent?.assignedTo || '').trim();
       }
+      if (!vendor) vendor = 'Belum Ditentukan / In-House';
+      const current = map.get(vendor) || { vendor, count: 0, verifiedCount: 0, baseCost: 0, tonnage: 0 };
       current.baseCost += calculateOpnameItemCost(item, { excludeRejected: true });
       current.tonnage += getEffectiveOpnameWeightKg(item);
       map.set(vendor, current);
     });
+
     return Array.from(map.values()).sort((a, b) => b.baseCost - a.baseCost);
-  }, [opnameItems, verifiedOnlyCost]);
+  }, [opnameItems, opnameUnits, opnameLeaves, verifiedOnlyCost]);
 
   // Handlers
   const handleUnitPriceChange = (item: WorkItem, newPrice: number) => {
@@ -302,6 +334,7 @@ export const RabOpnameView: React.FC<RabOpnameViewProps> = ({
   const handleExportExcel = async () => {
     try {
       setIsExporting(true);
+      const { exportRabOpnameExcel } = await import('../utils/rabExport');
       await exportRabOpnameExcel({
         vessel,
         schedule,
@@ -325,6 +358,7 @@ export const RabOpnameView: React.FC<RabOpnameViewProps> = ({
   const handleExportPdf = async () => {
     try {
       setIsExporting(true);
+      const { exportRabOpnamePdf } = await import('../utils/rabExport');
       await exportRabOpnamePdf({
         vessel,
         schedule,
@@ -396,7 +430,7 @@ export const RabOpnameView: React.FC<RabOpnameViewProps> = ({
               Rincian Biaya Opname &amp; Subcont (Realisasi Lapangan)
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Perhitungan biaya berdasarkan volume opname aktual ({opnameItems.length} item · {metrics.verifiedCount} terverifikasi) dibandingkan anggaran Repair List
+              Perhitungan biaya berdasarkan volume opname aktual ({metrics.totalCountableItems} item · {metrics.verifiedCount} terverifikasi) dibandingkan anggaran Repair List
             </p>
           </div>
         </div>
@@ -475,7 +509,7 @@ export const RabOpnameView: React.FC<RabOpnameViewProps> = ({
             {TonnageCalculator.formatRupiah(metrics.verifiedBaseCost)}
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
-            {metrics.verifiedCount} dari {opnameItems.length} item disetujui
+            {metrics.verifiedCount} dari {metrics.totalCountableItems} item disetujui
           </div>
         </div>
 
@@ -616,11 +650,15 @@ export const RabOpnameView: React.FC<RabOpnameViewProps> = ({
                   const catItems = filteredItems.filter((i) => i.categoryId === cat.id);
                   if (catItems.length === 0) return null;
 
+                  const catAllItems = opnameItems.filter((i) => i.categoryId === cat.id);
+                  const catCountableCount = countWorkItems(catItems, catAllItems);
+
                   const catOpTotal = catItems.reduce(
-                    (sum, i) => sum + calculateOpnameItemCost(i, { excludeRejected: true }),
+                    (sum, i) => sum + (opnameLeafIdSet.has(i.id) ? calculateOpnameItemCost(i, { excludeRejected: true }) : 0),
                     0
                   );
                   const catRepTotal = catItems.reduce((sum, i) => {
+                    if (!opnameLeafIdSet.has(i.id)) return sum;
                     const matched = getMatchedRepair(i);
                     return sum + (matched ? calculateRepairItemCost(matched) : calculateRepairItemCost(i));
                   }, 0);
@@ -629,7 +667,7 @@ export const RabOpnameView: React.FC<RabOpnameViewProps> = ({
                     <React.Fragment key={cat.id}>
                       <tr className="bg-emerald-900 text-white font-bold text-xs">
                         <td colSpan={8} className="py-2 px-3">
-                          {cat.code}. {cat.name.toUpperCase()} ({catItems.length} item)
+                          {cat.code}. {cat.name.toUpperCase()} ({catCountableCount} item)
                         </td>
                         <td className="py-2 px-3 text-right font-mono tabular-nums text-amber-300 whitespace-nowrap">
                           {TonnageCalculator.formatRupiah(catOpTotal)}

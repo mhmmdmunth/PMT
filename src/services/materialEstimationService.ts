@@ -1,4 +1,3 @@
-import ExcelJS from 'exceljs';
 import {
   ProjectMaterialEstimate,
   MaterialClassification,
@@ -1193,6 +1192,7 @@ export const materialEstimationService = {
     materials: ProjectMaterialEstimate[],
     categories: WorkCategory[]
   ): Promise<void> {
+    const ExcelJS = (await import('exceljs')).default;
     const workbook = new ExcelJS.Workbook();
     workbook.creator = 'Shipyard Repair List & Cost Estimator';
     workbook.lastModifiedBy = 'PPC Shipyard Engineer';

@@ -23,6 +23,7 @@ import {
 } from 'recharts';
 import { WorkItem, ProjectSchedule } from '../types';
 import { parseDateFlexible, formatDateToIso } from '../utils/dateUtils';
+import { getMeasurableLeafItems, hasDirectQtyOrUnit } from '../utils/workItemCounting';
 
 interface SCurveChartProps {
   workItems: WorkItem[];
@@ -110,7 +111,11 @@ export const SCurveChart: React.FC<SCurveChartProps> = ({ workItems, schedule })
   // Calculate Cumulative S-Curve Data Points
   const sCurveData = useMemo(() => {
     const points = [];
-    const validItems = workItems.filter(item => !item.isAreaHeader);
+    const measurableLeaves = getMeasurableLeafItems(workItems);
+    const scopedLeaves = measurableLeaves.filter(
+      (item) => hasDirectQtyOrUnit(item) || (item.totalPrice || 0) > 0 || (item.weightKg || 0) > 0
+    );
+    const validItems = scopedLeaves.length > 0 ? scopedLeaves : measurableLeaves;
     const totalCost = validItems.reduce((acc, item) => acc + (item.totalPrice || 0), 0);
     const itemsCount = validItems.length || 1;
     const totalDays = computedDates.length || 1;

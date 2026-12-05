@@ -33,18 +33,9 @@ import {
   Signatures,
   DefectSurvey,
 } from '../types';
-import { exportShipyardExcel } from '../utils/excelExport';
-import { exportShipyardPdf, PdfDocumentType } from '../utils/pdfExport';
-import { exportShipyardWord, WordDocumentType } from '../utils/wordExport';
-import {
-  parseImportFile,
-  generateImportTemplate,
-  generateCsvImportTemplate,
-  generateJsonImportTemplate,
-  exportShipyardCsv,
-  exportShipyardJson,
-  ParseResult,
-} from '../utils/fileImport';
+import type { PdfDocumentType } from '../utils/pdfExport';
+import type { WordDocumentType } from '../utils/wordExport';
+import type { ParseResult } from '../utils/fileImport';
 
 interface ExportImportModalProps {
   isOpen: boolean;
@@ -155,6 +146,7 @@ export const ExportImportModal: React.FC<ExportImportModalProps> = ({
     setIsExporting(true);
     try {
       if (selectedFormat === 'excel') {
+        const { exportShipyardExcel } = await import('../utils/excelExport');
         await exportShipyardExcel({
           vessel,
           schedule,
@@ -165,6 +157,7 @@ export const ExportImportModal: React.FC<ExportImportModalProps> = ({
         });
         onNotify?.('File Excel (.xlsx) dengan formula live berhasil diunduh!');
       } else if (selectedFormat === 'csv') {
+        const { exportShipyardCsv } = await import('../utils/fileImport');
         await exportShipyardCsv({
           categories,
           workItems,
@@ -173,6 +166,7 @@ export const ExportImportModal: React.FC<ExportImportModalProps> = ({
         });
         onNotify?.('File CSV (.csv) fleksibel UTF-8 berhasil diunduh!');
       } else if (selectedFormat === 'pdf') {
+        const { exportShipyardPdf } = await import('../utils/pdfExport');
         await exportShipyardPdf({
           vessel,
           schedule,
@@ -185,6 +179,7 @@ export const ExportImportModal: React.FC<ExportImportModalProps> = ({
         });
         onNotify?.('Dokumen PDF (.pdf) resmi berhasil diunduh!');
       } else if (selectedFormat === 'word') {
+        const { exportShipyardWord } = await import('../utils/wordExport');
         await exportShipyardWord({
           vessel,
           schedule,
@@ -198,6 +193,7 @@ export const ExportImportModal: React.FC<ExportImportModalProps> = ({
         });
         onNotify?.('Dokumen Word (.doc) yang dapat diedit berhasil diunduh!');
       } else if (selectedFormat === 'json') {
+        const { exportShipyardJson } = await import('../utils/fileImport');
         await exportShipyardJson({
           vessel,
           schedule,
@@ -229,6 +225,7 @@ export const ExportImportModal: React.FC<ExportImportModalProps> = ({
     setParsedResult(null);
 
     try {
+      const { parseImportFile } = await import('../utils/fileImport');
       const result = await parseImportFile(file, categories, workItems);
       setParsedResult(result);
       if (result.success) {
@@ -384,9 +381,10 @@ export const ExportImportModal: React.FC<ExportImportModalProps> = ({
                 <div className="px-3 py-1 font-bold text-slate-400 text-[10px] uppercase">Pilih Format Template:</div>
                 <button
                   type="button"
-                  onClick={() => {
-                    generateImportTemplate(categories, workItems, vessel.name);
+                  onClick={async () => {
                     setShowTemplateDropdown(false);
+                    const { generateImportTemplate } = await import('../utils/fileImport');
+                    await generateImportTemplate(categories, workItems, vessel.name);
                   }}
                   className="w-full text-left px-3 py-2 hover:bg-emerald-50 text-slate-700 hover:text-emerald-800 flex items-center gap-2 cursor-pointer"
                 >
@@ -398,9 +396,10 @@ export const ExportImportModal: React.FC<ExportImportModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    generateCsvImportTemplate(categories, workItems, vessel.name);
+                  onClick={async () => {
                     setShowTemplateDropdown(false);
+                    const { generateCsvImportTemplate } = await import('../utils/fileImport');
+                    generateCsvImportTemplate(categories, workItems, vessel.name);
                   }}
                   className="w-full text-left px-3 py-2 hover:bg-teal-50 text-slate-700 hover:text-teal-800 flex items-center gap-2 cursor-pointer"
                 >
@@ -412,9 +411,10 @@ export const ExportImportModal: React.FC<ExportImportModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    generateJsonImportTemplate(categories, workItems, vessel.name);
+                  onClick={async () => {
                     setShowTemplateDropdown(false);
+                    const { generateJsonImportTemplate } = await import('../utils/fileImport');
+                    generateJsonImportTemplate(categories, workItems, vessel.name);
                   }}
                   className="w-full text-left px-3 py-2 hover:bg-amber-50 text-slate-700 hover:text-amber-800 flex items-center gap-2 cursor-pointer"
                 >

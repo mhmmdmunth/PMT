@@ -1,6 +1,3 @@
-import ExcelJS from 'exceljs';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import { VesselSpec, ProjectSchedule, WorkCategory, WorkItem } from '../types';
 import { TonnageCalculator } from './tonnageCalculator';
 import {
@@ -15,6 +12,7 @@ import {
   getItemPriceBasis,
   SatisfactionRabStatus,
 } from './rabHelpers';
+import { countWorkItems, getMeasurableLeafIdSet } from './workItemCounting';
 
 function triggerDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -37,6 +35,7 @@ export async function exportRabOpnameExcel(params: {
   ppnPercent: number;
 }): Promise<void> {
   const { vessel, schedule, categories, opnameItems, repairItems, overheadPercent, ppnPercent } = params;
+  const ExcelJS = (await import('exceljs')).default;
   const wb = new ExcelJS.Workbook();
   wb.creator = 'Shipyard Docking Management System';
   const ws = wb.addWorksheet('RAB Opname', { pageSetup: { orientation: 'landscape', paperSize: 9 } });
@@ -76,6 +75,8 @@ export async function exportRabOpnameExcel(params: {
 
   const repairById = new Map(repairItems.map((r) => [r.id, r]));
   const repairByNo = new Map(repairItems.map((r) => [`${r.categoryId}::${r.itemNo}`, r]));
+  const opnameLeafIdSet = getMeasurableLeafIdSet(opnameItems);
+  const repairLeafIdSet = getMeasurableLeafIdSet(repairItems.length > 0 ? repairItems : opnameItems);
 
   let totalBaseOpname = 0;
   let totalBaseRepair = 0;
@@ -87,7 +88,7 @@ export async function exportRabOpnameExcel(params: {
 
     const catRow = ws.addRow({
       itemNo: cat.code,
-      description: cat.name.toUpperCase(),
+      description: `${cat.name.toUpperCase()} (${countWorkItems(catItems)} Item)`,
     });
     catRow.font = { bold: true, color: { argb: 'FF064E3B' } };
     catRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFECFDF5' } };
@@ -100,8 +101,12 @@ export async function exportRabOpnameExcel(params: {
       const opWeight = getEffectiveOpnameWeightKg(item);
       const basis = getItemPriceBasis(item);
 
-      totalBaseOpname += opCost;
-      totalBaseRepair += repCost;
+      if (opnameLeafIdSet.has(item.id)) {
+        totalBaseOpname += opCost;
+      }
+      if (matchedRepair ? repairLeafIdSet.has(matchedRepair.id) : opnameLeafIdSet.has(item.id)) {
+        totalBaseRepair += repCost;
+      }
 
       const row = ws.addRow({
         itemNo: item.itemNo,
@@ -170,6 +175,10 @@ export async function exportRabOpnamePdf(params: {
   ppnPercent: number;
 }): Promise<void> {
   const { vessel, schedule, categories, opnameItems, repairItems, overheadPercent, ppnPercent } = params;
+  const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
+    import('jspdf'),
+    import('jspdf-autotable'),
+  ]);
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
 
   doc.setFontSize(13);
@@ -185,6 +194,7 @@ export async function exportRabOpnamePdf(params: {
 
   const repairById = new Map(repairItems.map((r) => [r.id, r]));
   const repairByNo = new Map(repairItems.map((r) => [`${r.categoryId}::${r.itemNo}`, r]));
+  const opnameLeafIdSet = getMeasurableLeafIdSet(opnameItems);
 
   const bodyRows: any[] = [];
   let totalBaseOpname = 0;
@@ -196,7 +206,7 @@ export async function exportRabOpnamePdf(params: {
 
     bodyRows.push([
       {
-        content: `${cat.code}. ${cat.name.toUpperCase()}`,
+        content: `${cat.code}. ${cat.name.toUpperCase()} (${countWorkItems(catItems)} Item)`,
         colSpan: 9,
         styles: { fillColor: [236, 253, 245], textColor: [6, 78, 59], fontStyle: 'bold' },
       },
@@ -207,7 +217,9 @@ export async function exportRabOpnamePdf(params: {
       const opCost = calculateOpnameItemCost(item, { excludeRejected: true });
       const repCost = matchedRepair ? calculateRepairItemCost(matchedRepair) : calculateRepairItemCost(item);
       const opQty = getEffectiveOpnameQty(item);
-      totalBaseOpname += opCost;
+      if (opnameLeafIdSet.has(item.id)) {
+        totalBaseOpname += opCost;
+      }
 
       bodyRows.push([
         item.itemNo || '-',
@@ -266,6 +278,7 @@ export async function exportRabSatisfactionExcel(params: {
   ppnPercent: number;
 }): Promise<void> {
   const { vessel, schedule, categories, items, hasOpnameSource, notesMap, statusMap, overheadPercent, ppnPercent } = params;
+  const ExcelJS = (await import('exceljs')).default;
   const wb = new ExcelJS.Workbook();
   const ws = wb.addWorksheet('RAB Satisfaction Note', { pageSetup: { orientation: 'landscape', paperSize: 9 } });
 
@@ -298,6 +311,7 @@ export async function exportRabSatisfactionExcel(params: {
   headerRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
   headerRow.alignment = { vertical: 'middle', horizontal: 'center' };
 
+  const satLeafIdSet = getMeasurableLeafIdSet(items);
   let totalBase = 0;
   const sortedCategories = [...categories].sort((a, b) => a.sortOrder - b.sortOrder);
 
@@ -305,7 +319,7 @@ export async function exportRabSatisfactionExcel(params: {
     const catItems = items.filter((i) => i.categoryId === cat.id);
     if (catItems.length === 0) return;
 
-    const catRow = ws.addRow({ itemNo: cat.code, description: cat.name.toUpperCase() });
+    const catRow = ws.addRow({ itemNo: cat.code, description: `${cat.name.toUpperCase()} (${countWorkItems(catItems)} Item)` });
     catRow.font = { bold: true, color: { argb: 'FF064E3B' } };
     catRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFECFDF5' } };
 
@@ -314,7 +328,9 @@ export async function exportRabSatisfactionExcel(params: {
       const qty = hasOpnameSource ? getEffectiveOpnameQty(item) : getEffectiveRepairQty(item);
       const weight = hasOpnameSource ? getEffectiveOpnameWeightKg(item) : (item.weightKg || 0);
       const cost = calculateSatisfactionItemCost(item, hasOpnameSource);
-      totalBase += cost;
+      if (satLeafIdSet.has(item.id)) {
+        totalBase += cost;
+      }
 
       const row = ws.addRow({
         itemNo: item.itemNo,
@@ -374,6 +390,10 @@ export async function exportRabSatisfactionPdf(params: {
   ppnPercent: number;
 }): Promise<void> {
   const { vessel, schedule, categories, items, hasOpnameSource, notesMap, statusMap, overheadPercent, ppnPercent } = params;
+  const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
+    import('jspdf'),
+    import('jspdf-autotable'),
+  ]);
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
 
   doc.setFontSize(13);
@@ -387,6 +407,7 @@ export async function exportRabSatisfactionPdf(params: {
     20
   );
 
+  const satLeafIdSet = getMeasurableLeafIdSet(items);
   const bodyRows: any[] = [];
   let totalBase = 0;
   const sortedCategories = [...categories].sort((a, b) => a.sortOrder - b.sortOrder);
@@ -397,7 +418,7 @@ export async function exportRabSatisfactionPdf(params: {
 
     bodyRows.push([
       {
-        content: `${cat.code}. ${cat.name.toUpperCase()}`,
+        content: `${cat.code}. ${cat.name.toUpperCase()} (${countWorkItems(catItems)} Item)`,
         colSpan: 8,
         styles: { fillColor: [236, 253, 245], textColor: [6, 78, 59], fontStyle: 'bold' },
       },
@@ -407,7 +428,9 @@ export async function exportRabSatisfactionPdf(params: {
       const satStatus = deriveSatisfactionStatus(item, notesMap, statusMap);
       const qty = hasOpnameSource ? getEffectiveOpnameQty(item) : getEffectiveRepairQty(item);
       const cost = calculateSatisfactionItemCost(item, hasOpnameSource);
-      totalBase += cost;
+      if (satLeafIdSet.has(item.id)) {
+        totalBase += cost;
+      }
 
       bodyRows.push([
         item.itemNo || '-',

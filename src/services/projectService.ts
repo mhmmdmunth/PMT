@@ -18,6 +18,7 @@ import {
 } from '../data/shipyardTemplates';
 import { firebaseSyncService, CLIENT_INSTANCE_ID } from './firebaseSyncService';
 import { collectProjectExtras, applyProjectExtras } from './projectExtrasSync';
+import { summarizeWorkItems } from '../utils/workItemCounting';
 
 const PROJECTS_STORAGE_KEY = 'shipyard_multi_projects_v1';
 const ACTIVE_PROJECT_ID_KEY = 'shipyard_active_project_id_v1';
@@ -76,12 +77,36 @@ class ProjectService {
   private projects: ShipyardProject[] = [];
   private activeProjectId: string = 'proj-f049';
   private listeners: Set<() => void> = new Set();
+  private storageTimer: ReturnType<typeof setTimeout> | null = null;
   public readonly hadLocalProjectsOnBoot: boolean;
 
   constructor() {
     this.hadLocalProjectsOnBoot =
       typeof localStorage !== 'undefined' && Boolean(localStorage.getItem(PROJECTS_STORAGE_KEY));
+    if (typeof window !== 'undefined') {
+      window.addEventListener('beforeunload', () => {
+        this.flushStorage();
+      });
+    }
     this.loadFromStorage();
+  }
+
+  public flushStorage(): void {
+    if (this.storageTimer) {
+      clearTimeout(this.storageTimer);
+      this.storageTimer = null;
+      this.saveToStorage();
+    }
+  }
+
+  private scheduleSaveToStorage(delayMs = 450): void {
+    if (this.storageTimer) {
+      clearTimeout(this.storageTimer);
+    }
+    this.storageTimer = setTimeout(() => {
+      this.storageTimer = null;
+      this.saveToStorage();
+    }, delayMs);
   }
 
   private loadFromStorage() {
@@ -103,6 +128,20 @@ class ProjectService {
           } else {
             p.categories = [...DEFAULT_CATEGORIES];
             modified = true;
+          }
+
+          if (Array.isArray(p.workItems) && p.workItems.length > 0) {
+            const summary = summarizeWorkItems(p.workItems);
+            if (
+              p.totalItemsCount !== summary.totalItemsCount ||
+              p.progressPercent !== summary.averageProgressPercent ||
+              p.estimatedCost !== summary.totalCost
+            ) {
+              p.totalItemsCount = summary.totalItemsCount;
+              p.progressPercent = summary.averageProgressPercent;
+              p.estimatedCost = summary.totalCost;
+              modified = true;
+            }
           }
         });
 
@@ -154,6 +193,10 @@ class ProjectService {
   }
 
   private saveToStorage() {
+    if (this.storageTimer) {
+      clearTimeout(this.storageTimer);
+      this.storageTimer = null;
+    }
     try {
       // 1. Always attempt saving active project ID
       try {
@@ -308,6 +351,8 @@ class ProjectService {
       projectId: newId,
     }));
 
+    const seedSummary = summarizeWorkItems(seedItems);
+
     const newProject: ShipyardProject = {
       id: newId,
       vessel,
@@ -319,9 +364,9 @@ class ProjectService {
       status: schedule.status,
       lastModified: new Date().toISOString(),
       createdAt: new Date().toISOString(),
-      totalItemsCount: seedItems.length,
+      totalItemsCount: seedSummary.totalItemsCount,
       progressPercent: 0,
-      estimatedCost: seedItems.reduce((acc, curr) => acc + (curr.totalPrice || 0), 0),
+      estimatedCost: seedSummary.totalCost,
     };
 
     this.projects.unshift(newProject);
@@ -349,15 +394,7 @@ class ProjectService {
     if (idx >= 0) {
       const p = this.projects[idx];
       const updatedWorkItems = data.workItems || p.workItems;
-      const totalItems = updatedWorkItems.length;
-
-      let progressAvg = 0;
-      if (totalItems > 0) {
-        const sumProg = updatedWorkItems.reduce((acc, curr) => acc + (curr.progressPercent || 0), 0);
-        progressAvg = Number((sumProg / totalItems).toFixed(1));
-      }
-
-      const totalCost = updatedWorkItems.reduce((acc, curr) => acc + (curr.totalPrice || 0), 0);
+      const workSummary = summarizeWorkItems(updatedWorkItems);
 
       const updatedProjects = [...this.projects];
       updatedProjects[idx] = {
@@ -371,13 +408,13 @@ class ProjectService {
         signatures: data.signatures || p.signatures,
         status: data.schedule?.status || p.status,
         lastModified: options?.preserveLastModified ? p.lastModified : new Date().toISOString(),
-        totalItemsCount: totalItems,
-        progressPercent: progressAvg,
-        estimatedCost: totalCost,
+        totalItemsCount: workSummary.totalItemsCount,
+        progressPercent: workSummary.averageProgressPercent,
+        estimatedCost: workSummary.totalCost,
       };
       this.projects = updatedProjects;
 
-      this.saveToStorage();
+      this.scheduleSaveToStorage();
       this.notifyListeners();
       if (!options?.skipCloudSync) {
         void this.pushProjectToCloud(updatedProjects[idx]);
@@ -406,6 +443,15 @@ class ProjectService {
     const newId = `proj-copy-${Date.now().toString(36)}`;
     const newVesselId = `vessel-${Date.now().toString(36)}`;
 
+    const duplicatedWorkItems = source.workItems.map((w, idx) => ({
+      ...w,
+      id: `wi-${newId}-${idx + 1}`,
+      projectId: newId,
+      progressPercent: 0,
+      progressQty: 0,
+    }));
+    const dupSummary = summarizeWorkItems(duplicatedWorkItems);
+
     const duplicated: ShipyardProject = {
       ...source,
       id: newId,
@@ -421,18 +467,14 @@ class ProjectService {
         vesselId: newVesselId,
         status: 'Preparation',
       },
-      workItems: source.workItems.map((w, idx) => ({
-        ...w,
-        id: `wi-${newId}-${idx + 1}`,
-        projectId: newId,
-        progressPercent: 0,
-        progressQty: 0,
-      })),
+      workItems: duplicatedWorkItems,
       defectSurveys: [],
       status: 'Preparation',
       createdAt: new Date().toISOString(),
       lastModified: new Date().toISOString(),
+      totalItemsCount: dupSummary.totalItemsCount,
       progressPercent: 0,
+      estimatedCost: dupSummary.totalCost,
     };
 
     this.projects.unshift(duplicated);
@@ -468,12 +510,10 @@ class ProjectService {
     if (!doc || !doc.id || doc.isDeleted) return null;
     const workItems: WorkItem[] = Array.isArray(doc.workItems) ? doc.workItems : [];
     const opnameItems: WorkItem[] = Array.isArray(doc.opnameItems) ? doc.opnameItems : [];
-    const totalItems = workItems.length;
-    const progressAvg =
-      totalItems > 0
-        ? Number((workItems.reduce((acc, w) => acc + (w.progressPercent || 0), 0) / totalItems).toFixed(1))
-        : 0;
-    const totalCost = workItems.reduce((acc, w) => acc + (w.totalPrice || 0), 0);
+    const workSummary = summarizeWorkItems(workItems);
+    const totalItems = workSummary.totalItemsCount;
+    const progressAvg = workSummary.averageProgressPercent;
+    const totalCost = workSummary.totalCost;
 
     const categories: WorkCategory[] =
       Array.isArray(doc.categories) && doc.categories.length > 0 ? [...doc.categories] : [...DEFAULT_CATEGORIES];

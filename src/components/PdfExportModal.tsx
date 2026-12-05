@@ -19,8 +19,9 @@ import {
   Signatures,
   DefectSurvey,
 } from '../types';
-import { exportShipyardPdf, getPdfBlobUrl, PdfDocumentType, PdfOrientation } from '../utils/pdfExport';
+import type { PdfDocumentType, PdfOrientation } from '../utils/pdfExport';
 import { TonnageCalculator } from '../utils/tonnageCalculator';
+import { countWorkItems, getMeasurableLeafItems } from '../utils/workItemCounting';
 import { PdfPreviewModal } from './PdfPreviewModal';
 
 interface PdfExportModalProps {
@@ -106,6 +107,7 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
 
       onSaveSignatures(updatedSigs);
 
+      const { exportShipyardPdf } = await import('../utils/pdfExport');
       await exportShipyardPdf({
         vessel,
         schedule,
@@ -140,6 +142,7 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
 
       onSaveSignatures(updatedSigs);
 
+      const { getPdfBlobUrl } = await import('../utils/pdfExport');
       const dataUrl = await getPdfBlobUrl({
         vessel,
         schedule,
@@ -161,8 +164,10 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
     }
   };
 
-  const totalTonnage = workItems.reduce((acc, i) => acc + (i.weightKg || 0), 0);
-  const totalCost = workItems.reduce((acc, i) => acc + (i.totalPrice || 0), 0);
+  const measurableLeaves = getMeasurableLeafItems(workItems);
+  const totalTonnage = measurableLeaves.reduce((acc, i) => acc + (i.weightKg || 0), 0);
+  const totalCost = measurableLeaves.reduce((acc, i) => acc + (i.totalPrice || 0), 0);
+  const totalCountableItems = countWorkItems(workItems);
 
   return (
     <>
@@ -311,7 +316,7 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
               </div>
               <div className="flex justify-between text-slate-600">
                 <span>Jumlah Item Pekerjaan:</span>
-                <span className="font-semibold text-slate-900">{workItems.length} Items (Hierarki Kategori &amp; Area)</span>
+                <span className="font-semibold text-slate-900">{totalCountableItems} Items (Hierarki Kategori &amp; Area)</span>
               </div>
               <div className="flex justify-between text-slate-600">
                 <span>Grand Total Tonase Baja:</span>

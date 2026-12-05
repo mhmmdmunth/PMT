@@ -30,12 +30,12 @@ import { googleDriveService, DriveFile, DriveFolderBreadcrumb } from '../service
 import {
   googleSignIn,
   initGoogleAuth,
-  getGoogleAccessToken,
+  hasGoogleAccessToken,
   getCachedGoogleUser,
   clearGoogleAccessToken,
 } from '../services/googleAuthService';
 import { VesselSpec, ProjectSchedule, WorkCategory, WorkItem, DefectSurvey, Signatures } from '../types';
-import { exportShipyardExcel } from '../utils/excelExport';
+import { countWorkItems } from '../utils/workItemCounting';
 
 interface GoogleDriveModalProps {
   isOpen: boolean;
@@ -109,7 +109,7 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
 
-    const token = getGoogleAccessToken();
+    const token = hasGoogleAccessToken();
     const user = getCachedGoogleUser();
     if (token) {
       setIsConnected(true);
@@ -720,7 +720,7 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
                               </button>
                             )}
 
-                            {file.webViewLink && (
+                            {file.webViewLink && file.webViewLink.startsWith('https://') && (
                               <a
                                 href={file.webViewLink}
                                 target="_blank"
@@ -760,7 +760,7 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
                     </h4>
                   </div>
                   <p className="text-xs text-emerald-800">
-                    Mencadangkan seluruh BOQ Repair List ({workItems.length} item), jadwal docking ({schedule.dockingDurationDays || 30} hari), spesifikasi kapal, survei kerusakan, dan data teknis langsung ke Google Drive.
+                    Mencadangkan seluruh BOQ Repair List ({countWorkItems(workItems)} item), jadwal docking ({schedule.dockingDurationDays || 30} hari), spesifikasi kapal, survei kerusakan, dan data teknis langsung ke Google Drive.
                   </p>
                 </div>
 

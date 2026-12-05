@@ -59,6 +59,11 @@ import { WorkItem, WorkCategory, ProjectSchedule, VesselSpec } from '../types';
 import { sqliteService } from '../services/sqliteService';
 import { parseDateFlexible, formatDateToIso, formatDateToDisplay, formatDayName } from '../utils/dateUtils';
 import { recalculateProjectHierarchyProgress } from '../utils/hierarchyProgressUtils';
+import {
+  getCountableWorkUnits,
+  getUnitProgressPercent,
+  isUnitCompleted,
+} from '../utils/workItemCounting';
 
 interface PlanProgressModuleProps {
   vessel: VesselSpec;
@@ -751,10 +756,24 @@ export const PlanProgressModule: React.FC<PlanProgressModuleProps> = React.memo(
     []
   );
 
-  // Total count of overdue leaf work items
+  const countableUnits = useMemo(() => getCountableWorkUnits(workItems), [workItems]);
+
+  // Total count of overdue countable work units
   const overdueItemsCount = useMemo(() => {
-    return validWorkItems.filter((i) => isItemOverdue(i.targetEndDate, i.progressPercent, i.isCompleted, i.dailyLogs)).length;
-  }, [validWorkItems, isItemOverdue]);
+    return countableUnits.filter((unit) => {
+      if (unit.constituents.length > 0 && !(unit.constituents.length === 1 && unit.constituents[0].id === unit.item.id)) {
+        return unit.constituents.some((c) =>
+          isItemOverdue(c.targetEndDate, c.progressPercent, c.isCompleted, c.dailyLogs)
+        );
+      }
+      return isItemOverdue(
+        unit.item.targetEndDate,
+        unit.item.progressPercent,
+        unit.item.isCompleted,
+        unit.item.dailyLogs
+      );
+    }).length;
+  }, [countableUnits, isItemOverdue]);
 
   // Filtered grouped work items based on search, selected category, and filterStatus
   const filteredGroupedWorkItems = useMemo(() => {
@@ -930,11 +949,21 @@ export const PlanProgressModule: React.FC<PlanProgressModuleProps> = React.memo(
     const effectiveActual = Math.max(currentActual, maxActual);
     const deviation = Math.round((effectiveActual - currentPlan) * 10) / 10;
 
-    // Item status breakdown
-    const itemsTotal = validWorkItems.length;
-    const itemsCompleted = validWorkItems.filter((i) => (i.progressPercent || 0) >= 100).length;
-    const itemsInProgress = validWorkItems.filter((i) => (i.progressPercent || 0) > 0 && (i.progressPercent || 0) < 100).length;
-    const itemsPending = validWorkItems.filter((i) => (i.progressPercent || 0) === 0).length;
+    // Item status breakdown (mengikuti aturan hitung item Qty/Satuan hierarkis)
+    const itemsTotal = countableUnits.length;
+    let itemsCompleted = 0;
+    let itemsInProgress = 0;
+    let itemsPending = 0;
+    countableUnits.forEach((unit) => {
+      const pct = getUnitProgressPercent(unit);
+      if (isUnitCompleted(unit) || pct >= 100) {
+        itemsCompleted++;
+      } else if (pct > 0) {
+        itemsInProgress++;
+      } else {
+        itemsPending++;
+      }
+    });
 
     // Monetary value completed
     const completedCost = validWorkItems.reduce((acc, i) => {
@@ -982,7 +1011,7 @@ export const PlanProgressModule: React.FC<PlanProgressModuleProps> = React.memo(
       activePhase,
       todayIdx,
     };
-  }, [timelineDates, dailyCumulativeProgress, validWorkItems, projectStartDate, projectEndDate, totalDurationDays, arrivalDate, dockingDate, undockingDate, finishWorkDate, sailOutDate]);
+  }, [timelineDates, dailyCumulativeProgress, validWorkItems, countableUnits, projectStartDate, projectEndDate, totalDurationDays, arrivalDate, dockingDate, undockingDate, finishWorkDate, sailOutDate]);
 
   // Weekly performance breakdown table data for S-Curve Analytics
   const weeklyBreakdown = useMemo(() => {
@@ -1029,31 +1058,38 @@ export const PlanProgressModule: React.FC<PlanProgressModuleProps> = React.memo(
   // Category breakdown for summary view
   const categoryBreakdown = useMemo(() => {
     return categories.map((cat) => {
+      const catAllItems = workItems.filter((i) => i.categoryId === cat.id || i.categoryId === cat.code);
+      const catUnits = getCountableWorkUnits(catAllItems);
       const catItems = validWorkItems.filter((i) => i.categoryId === cat.id || i.categoryId === cat.code);
       const totalCost = catItems.reduce((acc, i) => acc + (i.totalPrice || 0), 0);
       const wf = globalTotalCost > 0 ? ((totalCost / globalTotalCost) * 100).toFixed(2) : '0.00';
-      
-      const completedCount = catItems.filter((i) => (i.progressPercent || 0) >= 100).length;
-      const inProgressCount = catItems.filter((i) => (i.progressPercent || 0) > 0 && (i.progressPercent || 0) < 100).length;
-      
+
+      let completedCount = 0;
+      let inProgressCount = 0;
+      catUnits.forEach((unit) => {
+        const pct = getUnitProgressPercent(unit);
+        if (isUnitCompleted(unit) || pct >= 100) completedCount++;
+        else if (pct > 0) inProgressCount++;
+      });
+
       let avgActual = 0;
       if (totalCost > 0) {
         avgActual = catItems.reduce((acc, i) => acc + ((i.progressPercent || 0) * (i.totalPrice || 0)), 0) / totalCost;
-      } else if (catItems.length > 0) {
-        avgActual = catItems.reduce((acc, i) => acc + (i.progressPercent || 0), 0) / catItems.length;
+      } else if (catUnits.length > 0) {
+        avgActual = catUnits.reduce((acc, u) => acc + getUnitProgressPercent(u), 0) / catUnits.length;
       }
 
       return {
         category: cat,
-        itemsCount: catItems.length,
+        itemsCount: catUnits.length,
         totalCost,
         wf,
         completedCount,
         inProgressCount,
         avgActual: Math.round(avgActual * 10) / 10,
       };
-    }).filter((c) => c.itemsCount > 0);
-  }, [categories, validWorkItems, globalTotalCost]);
+    }).filter((c) => c.itemsCount > 0 || c.totalCost > 0);
+  }, [categories, workItems, validWorkItems, globalTotalCost]);
 
   // Toggle expand / collapse all nodes
   const handleToggleAllNodes = () => {

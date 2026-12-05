@@ -23,6 +23,12 @@ import { WorkCategory, WorkItem, ProjectSchedule, VesselSpec } from '../types';
 import { TonnageCalculator } from '../utils/tonnageCalculator';
 import { ProgressInputModal } from './ProgressInputModal';
 import { TabExportImportButton } from './TabExportImportButton';
+import {
+  getCountableWorkUnits,
+  getMeasurableLeafItems,
+  getUnitProgressPercent,
+  isUnitCompleted,
+} from '../utils/workItemCounting';
 
 interface ProgressMonitoringProps {
   categories: WorkCategory[];
@@ -157,61 +163,33 @@ export const ProgressMonitoring: React.FC<ProgressMonitoringProps> = ({
 
   // --- CORE METRICS CALCULATIONS ---
   const metrics = useMemo(() => {
-    // 1. Task Progress (Calculated using weighted percentage of actionable items)
-    const leaves = workItems.filter((item) => isLeafItem(item) || (!isAreaHeader(item) && !isSubsystem(item)));
-    const totalLeaves = leaves.length > 0 ? leaves.length : workItems.length;
-    
-    const sumPercent = (leaves.length > 0 ? leaves : workItems).reduce(
-      (sum, item) => sum + getItemProgressPercent(item),
-      0
-    );
+    const countableUnits = getCountableWorkUnits(workItems);
+    const measurableLeaves = getMeasurableLeafItems(workItems);
+
+    // 1. Task Progress (Calculated using countable units per Qty/Satuan hierarchy rules)
+    const totalLeaves = countableUnits.length;
+    const sumPercent = countableUnits.reduce((sum, unit) => sum + getUnitProgressPercent(unit), 0);
     const taskProgressPercent = totalLeaves > 0 ? Math.round(sumPercent / totalLeaves) : 0;
-    const completedLeaves = (leaves.length > 0 ? leaves : workItems).filter(
-      (item) => getItemProgressPercent(item) >= 100
+    const completedLeaves = countableUnits.filter(
+      (unit) => isUnitCompleted(unit) || getUnitProgressPercent(unit) >= 100
     ).length;
 
-    // 2. Physical Tonnage Progress (Tonnage baja kg realisasi)
-    const totalTonnageKg = workItems.reduce((sum, item) => sum + (item.weightKg || 0), 0);
-    const completedTonnageKg = workItems.reduce((sum, item) => {
+    // 2. Physical Tonnage Progress (Tonnage baja kg realisasi, anti double-counting)
+    const totalTonnageKg = measurableLeaves.reduce((sum, item) => sum + (item.weightKg || 0), 0);
+    const completedTonnageKg = measurableLeaves.reduce((sum, item) => {
       const pct = getItemProgressPercent(item);
-      if (isLeafItem(item)) {
-        return sum + ((item.weightKg || 0) * pct) / 100;
-      } else if (isSubsystem(item)) {
-        const subLeaves = getLeafsForSubsystem(item.id);
-        if (subLeaves.length === 0) {
-          return sum + ((item.weightKg || 0) * pct) / 100;
-        }
-      } else if (isAreaHeader(item)) {
-        const subs = getSubsystemsForArea(item.id);
-        if (subs.length === 0) {
-          return sum + ((item.weightKg || 0) * pct) / 100;
-        }
-      }
-      return sum;
+      return sum + ((item.weightKg || 0) * pct) / 100;
     }, 0);
 
     const tonnageProgressPercent = totalTonnageKg > 0
       ? Math.round((completedTonnageKg / totalTonnageKg) * 100)
       : taskProgressPercent;
 
-    // 3. Cost Weight Progress (Bobot RAB)
-    const totalProjectCost = workItems.reduce((sum, item) => sum + (item.totalPrice || 0), 0);
-    const completedProjectCost = workItems.reduce((sum, item) => {
+    // 3. Cost Weight Progress (Bobot RAB, anti double-counting)
+    const totalProjectCost = measurableLeaves.reduce((sum, item) => sum + (item.totalPrice || 0), 0);
+    const completedProjectCost = measurableLeaves.reduce((sum, item) => {
       const pct = getItemProgressPercent(item);
-      if (isLeafItem(item)) {
-        return sum + ((item.totalPrice || 0) * pct) / 100;
-      } else if (isSubsystem(item)) {
-        const subLeaves = getLeafsForSubsystem(item.id);
-        if (subLeaves.length === 0) {
-          return sum + ((item.totalPrice || 0) * pct) / 100;
-        }
-      } else if (isAreaHeader(item)) {
-        const subs = getSubsystemsForArea(item.id);
-        if (subs.length === 0) {
-          return sum + ((item.totalPrice || 0) * pct) / 100;
-        }
-      }
-      return sum;
+      return sum + ((item.totalPrice || 0) * pct) / 100;
     }, 0);
 
     const costProgressPercent = totalProjectCost > 0

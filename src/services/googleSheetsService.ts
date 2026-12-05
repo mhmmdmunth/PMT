@@ -1,17 +1,159 @@
-import { WorkCategory, WorkItem, VesselSpec } from '../types';
+import { WorkCategory, WorkItem, VesselSpec, ProjectSchedule } from '../types';
 import { getGoogleAccessToken, clearGoogleAccessToken } from './googleAuthService';
-import { parseImportFile, validateWorkItemsForSqlite } from '../utils/fileImport';
+import { countWorkItems, getMeasurableLeafItems } from '../utils/workItemCounting';
 
 export interface LinkedSpreadsheet {
   spreadsheetId: string;
   spreadsheetUrl: string;
   title: string;
   sheetName: string;
+  availableSheets?: string[];
   lastSyncedAt?: string;
   totalRows?: number;
 }
 
+export interface SheetTabInfo {
+  sheetId: number;
+  title: string;
+  rowCount?: number;
+}
+
+export interface SpreadsheetMetadata {
+  spreadsheetId: string;
+  spreadsheetUrl: string;
+  documentTitle: string;
+  sheets: SheetTabInfo[];
+}
+
+export interface DriveSpreadsheetItem {
+  id: string;
+  name: string;
+  modifiedTime?: string;
+  webViewLink?: string;
+}
+
 const STORAGE_KEY_PREFIX = 'shipyard_linked_sheet_';
+
+export function getSafeGoogleSheetUrl(spreadsheetId: string, candidateUrl?: string): string {
+  const cleanId = (spreadsheetId || '').replace(/[^a-zA-Z0-9-_]/g, '');
+  if (candidateUrl) {
+    try {
+      const parsed = new URL(candidateUrl);
+      if (parsed.protocol === 'https:' && parsed.hostname === 'docs.google.com') {
+        return parsed.toString();
+      }
+    } catch {
+      // Fallback to canonical URL below
+    }
+  }
+  return `https://docs.google.com/spreadsheets/d/${cleanId}/edit`;
+}
+
+function buildWeightFormula(it: WorkItem, rowNumber: number): string {
+  const r = rowNumber;
+  const matType = (it.type || '').toUpperCase();
+  if (matType.startsWith('PL') || matType.includes('PLATE') || matType.includes('PELAT')) {
+    return `=IF(AND(F${r}>0,G${r}>0,H${r}>0,K${r}>0),F${r}*G${r}*H${r}*0.00000785*K${r},${it.weightKg || 0})`;
+  }
+  if (matType.startsWith('PP') || matType.includes('PIPE') || matType.includes('PIPA')) {
+    return `=IF(AND(G${r}>0,H${r}>0),(G${r}-H${r})*H${r}*0.0246615*(IF(I${r}>0,I${r}/1000,IF(F${r}>100,F${r}/1000,6)))*IF(J${r}>0,J${r},K${r}),${it.weightKg || 0})`;
+  }
+  if (matType.startsWith('RB') || matType.includes('ROUND') || matType.includes('AS ')) {
+    return `=IF(F${r}>0,0.006165*F${r}*F${r}*(IF(I${r}>0,I${r}/1000,6))*IF(J${r}>0,J${r},K${r}),${it.weightKg || 0})`;
+  }
+  if (matType.startsWith('EA') || matType.startsWith('L') || matType.includes('ANGLE') || matType.includes('SIKU')) {
+    return `=IF(AND(F${r}>0,H${r}>0),(F${r}+IF(G${r}>0,G${r},F${r})-H${r})*H${r}*0.00785*(IF(I${r}>0,I${r}/1000,6))*IF(J${r}>0,J${r},K${r}),${it.weightKg || 0})`;
+  }
+  return it.weightKg ? String(it.weightKg) : '';
+}
+
+function buildRepairListRows(
+  categories: WorkCategory[],
+  workItems: WorkItem[],
+  startRow: number
+): { values: (string | number)[][]; areaRowIndices: number[]; categoryRowIndices: number[] } {
+  const values: (string | number)[][] = [];
+  const areaRowIndices: number[] = [];
+  const categoryRowIndices: number[] = [];
+
+  // Header Row (17 columns: A - Q)
+  values.push([
+    'No. Item',
+    'Kategori',
+    'Deskripsi Pekerjaan',
+    'Keterangan',
+    'Material / Spesifikasi',
+    'D1 (L/P)',
+    'D2 (W/L)',
+    'D3 (Tebal)',
+    'Panjang (dLen)',
+    'D4 (Faktor)',
+    'Qty',
+    'Satuan',
+    'Berat Tonase (kg)',
+    'Harga Satuan (Rp)',
+    'Total Biaya (Rp)',
+    'Remark',
+    'Progress (%)',
+  ]);
+
+  let rowPointer = startRow + 1;
+  categories.forEach((cat) => {
+    const catItems = workItems.filter((i) => i.categoryId === cat.id);
+    if (catItems.length === 0) return;
+
+    categoryRowIndices.push(rowPointer - 1);
+    values.push([
+      `${cat.code} - ${cat.name.toUpperCase()}`,
+      '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '',
+    ]);
+    rowPointer++;
+
+    catItems.forEach((it) => {
+      const isArea = it.isAreaHeader || it.itemLevel === 1;
+      const isSub = it.itemLevel === 2;
+
+      let descText = it.description || '';
+      if (isArea && !descText.includes('[AREA]')) {
+        descText = `[AREA] ${descText}`;
+        areaRowIndices.push(rowPointer - 1);
+      } else if (isSub && !descText.includes('[SUB-SYSTEM]')) {
+        descText = `[SUB-SYSTEM] ${descText}`;
+      }
+
+      const r = rowPointer;
+      const weightFormula = buildWeightFormula(it, r);
+      const totalCostFormula = it.unitPrice
+        ? `=IF(AND(ISNUMBER(K${r}),ISNUMBER(N${r})),K${r}*N${r},${it.totalPrice || 0})`
+        : it.totalPrice
+        ? String(it.totalPrice)
+        : '';
+
+      values.push([
+        it.itemNo || '',
+        cat.name,
+        descText,
+        it.notes || '',
+        it.type || '',
+        it.d1 ? Number(it.d1) || it.d1 : '',
+        it.d2 ? Number(it.d2) || it.d2 : '',
+        it.d3 ? Number(it.d3) || it.d3 : '',
+        it.dLen ? Number(it.dLen) || it.dLen : '',
+        it.d4 ? Number(it.d4) || it.d4 : '',
+        it.qty !== undefined && it.qty !== null ? it.qty : '',
+        it.unit || '',
+        weightFormula,
+        it.unitPrice || '',
+        totalCostFormula,
+        it.remark || '',
+        it.progressPercent !== undefined && it.progressPercent !== null ? it.progressPercent : '',
+      ]);
+      rowPointer++;
+    });
+  });
+
+  return { values, areaRowIndices, categoryRowIndices };
+}
 
 export class GoogleSheetsService {
   /**
@@ -20,7 +162,13 @@ export class GoogleSheetsService {
   public getLinkedSpreadsheet(projectId: string): LinkedSpreadsheet | null {
     try {
       const saved = localStorage.getItem(`${STORAGE_KEY_PREFIX}${projectId}`);
-      if (saved) return JSON.parse(saved);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed?.spreadsheetId) {
+          parsed.spreadsheetUrl = getSafeGoogleSheetUrl(parsed.spreadsheetId, parsed.spreadsheetUrl);
+        }
+        return parsed;
+      }
     } catch (e) {
       console.warn('Failed to get linked spreadsheet', e);
     }
@@ -32,7 +180,11 @@ export class GoogleSheetsService {
    */
   public saveLinkedSpreadsheet(projectId: string, linked: LinkedSpreadsheet): void {
     try {
-      localStorage.setItem(`${STORAGE_KEY_PREFIX}${projectId}`, JSON.stringify(linked));
+      const safeLinked: LinkedSpreadsheet = {
+        ...linked,
+        spreadsheetUrl: getSafeGoogleSheetUrl(linked.spreadsheetId, linked.spreadsheetUrl),
+      };
+      localStorage.setItem(`${STORAGE_KEY_PREFIX}${projectId}`, JSON.stringify(safeLinked));
     } catch (e) {
       console.warn('Failed to save linked spreadsheet', e);
     }
@@ -55,33 +207,162 @@ export class GoogleSheetsService {
   public parseSpreadsheetId(urlOrId: string): string | null {
     if (!urlOrId) return null;
     const clean = urlOrId.trim();
-    // Matches /spreadsheets/d/([a-zA-Z0-9-_]+)
     const match = clean.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
     if (match && match[1]) {
       return match[1];
     }
-    // If it's already an ID (alphanumeric with - and _)
     if (/^[a-zA-Z0-9-_]{20,}$/.test(clean)) {
       return clean;
     }
     return null;
   }
 
+  private handleSheetsHttpError(status: number, errJson: any, fallbackMessage: string): never {
+    const msg = errJson?.error?.message || '';
+    if (
+      status === 401 ||
+      status === 403 ||
+      msg.toLowerCase().includes('scope') ||
+      msg.toLowerCase().includes('permission') ||
+      msg.toLowerCase().includes('invalid authentication')
+    ) {
+      clearGoogleAccessToken();
+      throw new Error(
+        'Sesi izin Google Sheets berakhir atau belum lengkap. Silakan klik "Sign in with Google" untuk menghubungkan ulang.'
+      );
+    }
+    throw new Error(msg || fallbackMessage);
+  }
+
   /**
-   * Create a new formatted Google Spreadsheet for the Repair List
+   * List recent Google Spreadsheets from the user's Google Drive
+   */
+  public async listUserSpreadsheets(pageSize = 20): Promise<DriveSpreadsheetItem[]> {
+    const token = await getGoogleAccessToken();
+    if (!token) {
+      throw new Error('Autentikasi Google diperlukan. Silakan masuk dengan Google terlebih dahulu.');
+    }
+
+    const q = encodeURIComponent(
+      "mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false"
+    );
+    const fields = encodeURIComponent('files(id, name, modifiedTime, webViewLink)');
+    const orderBy = encodeURIComponent('modifiedTime desc');
+
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=${fields}&orderBy=${orderBy}&pageSize=${pageSize}&spaces=drive`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    );
+
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      this.handleSheetsHttpError(res.status, err, 'Gagal memuat daftar Google Sheets dari Drive.');
+    }
+
+    const data = await res.json();
+    return (data.files || []).map((f: any) => ({
+      id: f.id,
+      name: f.name,
+      modifiedTime: f.modifiedTime,
+      webViewLink: getSafeGoogleSheetUrl(f.id, f.webViewLink),
+    }));
+  }
+
+  /**
+   * Fetch spreadsheet document metadata and all sheet tab names
+   */
+  public async fetchSpreadsheetMetadata(spreadsheetId: string): Promise<SpreadsheetMetadata> {
+    const token = await getGoogleAccessToken();
+    if (!token) {
+      throw new Error('Autentikasi Google diperlukan untuk membaca metadata spreadsheet.');
+    }
+
+    const res = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=spreadsheetId,spreadsheetUrl,properties.title,sheets.properties(sheetId,title,gridProperties)`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    );
+
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      this.handleSheetsHttpError(res.status, err, 'Gagal membaca metadata Google Spreadsheet.');
+    }
+
+    const meta = await res.json();
+    const sheets: SheetTabInfo[] = (meta.sheets || []).map((s: any) => ({
+      sheetId: s.properties?.sheetId ?? 0,
+      title: s.properties?.title || 'Sheet1',
+      rowCount: s.properties?.gridProperties?.rowCount,
+    }));
+
+    return {
+      spreadsheetId: meta.spreadsheetId || spreadsheetId,
+      spreadsheetUrl: getSafeGoogleSheetUrl(meta.spreadsheetId || spreadsheetId, meta.spreadsheetUrl),
+      documentTitle: meta.properties?.title || `Spreadsheet (${spreadsheetId.slice(0, 8)})`,
+      sheets,
+    };
+  }
+
+  /**
+   * Create a new formatted multi-tab Google Spreadsheet for direct online editing
    */
   public async createRepairListSpreadsheet(
     vessel: VesselSpec,
     categories: WorkCategory[],
-    workItems: WorkItem[]
+    workItems: WorkItem[],
+    schedule?: ProjectSchedule,
+    opnameItems?: WorkItem[]
   ): Promise<LinkedSpreadsheet> {
     const token = await getGoogleAccessToken();
     if (!token) {
       throw new Error('Autentikasi Google diperlukan. Silakan login ke Google terlebih dahulu.');
     }
 
-    const title = `Repair List & RAB Kapal ${vessel.name || 'Shipyard'} (${vessel.projectNo || 'Proj'})`;
-    const sheetTitle = 'Repair List & RAB';
+    const title = `Repair List & RAB - ${vessel.name || 'Shipyard'} (${vessel.projectNo || 'Proj'})`;
+    const mainSheetTitle = 'Repair List & RAB';
+    const summarySheetTitle = 'Ringkasan & Info Kapal';
+    const opnameSheetTitle = 'Opname & Progres';
+
+    const sheetsPayload: any[] = [
+      {
+        properties: {
+          sheetId: 0,
+          title: mainSheetTitle,
+          gridProperties: {
+            rowCount: Math.max(150, workItems.length + 60),
+            columnCount: 17,
+            frozenRowCount: 4,
+          },
+        },
+      },
+      {
+        properties: {
+          sheetId: 1,
+          title: summarySheetTitle,
+          gridProperties: {
+            rowCount: 40,
+            columnCount: 6,
+          },
+        },
+      },
+    ];
+
+    if (opnameItems && opnameItems.length > 0) {
+      sheetsPayload.push({
+        properties: {
+          sheetId: 2,
+          title: opnameSheetTitle,
+          gridProperties: {
+            rowCount: Math.max(120, opnameItems.length + 40),
+            columnCount: 17,
+            frozenRowCount: 4,
+          },
+        },
+      });
+    }
 
     // 1. Create Spreadsheet
     const createRes = await fetch('https://sheets.googleapis.com/v4/spreadsheets', {
@@ -91,266 +372,316 @@ export class GoogleSheetsService {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        properties: {
-          title,
-        },
-        sheets: [
-          {
-            properties: {
-              title: sheetTitle,
-              gridProperties: {
-                rowCount: Math.max(100, workItems.length + 50),
-                columnCount: 16,
-                frozenRowCount: 4,
-              },
-            },
-          },
-        ],
+        properties: { title },
+        sheets: sheetsPayload,
       }),
     });
 
     if (!createRes.ok) {
       const err = await createRes.json().catch(() => ({}));
-      const msg = err.error?.message || '';
-      if (createRes.status === 403 || msg.toLowerCase().includes('scope') || msg.toLowerCase().includes('permission')) {
-        clearGoogleAccessToken();
-        throw new Error('Izin akses Google Sheets diperlukan. Silakan klik "Sign in with Google" untuk memberikan izin akses.');
-      }
-      throw new Error(msg || 'Gagal membuat Google Spreadsheet baru.');
+      this.handleSheetsHttpError(createRes.status, err, 'Gagal membuat Google Spreadsheet baru.');
     }
 
     const createdData = await createRes.json();
     const spreadsheetId = createdData.spreadsheetId;
-    const spreadsheetUrl = createdData.spreadsheetUrl;
+    const spreadsheetUrl = getSafeGoogleSheetUrl(spreadsheetId, createdData.spreadsheetUrl);
 
-    // 2. Prepare Data Rows
-    const values: (string | number)[][] = [];
+    // 2. Prepare Main Tab Data Rows (Rows 1..3 banner + Row 4 header + Row 5+ data)
+    const bannerRows: (string | number)[][] = [
+      [`REPAIR LIST & ESTIMASI BIAYA (RAB GALANGAN) - ${(vessel.name || 'KAPAL').toUpperCase()}`],
+      [
+        `Kapal: ${vessel.name || '-'} | No. Proyek: ${vessel.projectNo || '-'} | Kelas: ${vessel.classification || '-'} | Owner: ${vessel.companyOwner || '-'} | Sync: ${new Date().toLocaleString('id-ID')}`,
+      ],
+      [],
+    ];
 
-    // Title Row 1
-    values.push([
-      `REPAIR LIST & ESTIMASI BIAYA (RAB GALANGAN) - ${vessel.name.toUpperCase()}`,
-      '', '', '', '', '', '', '', '', '', '', '', '', '', '',
-    ]);
-
-    // Subtitle Row 2
-    values.push([
-      `Kapal: ${vessel.name} | No. Proyek: ${vessel.projectNo} | Kelas: ${vessel.classification} | Owner: ${vessel.companyOwner}`,
-      '', '', '', '', '', '', '', '', '', '', '', '', '', '',
-    ]);
-
-    // Blank Row 3
-    values.push([]);
-
-    // Header Row 4
-    values.push([
-      'No. Item',
-      'Kategori',
-      'Deskripsi Pekerjaan',
-      'Keterangan',
-      'Material / Spesifikasi',
-      'D1 (L/P)',
-      'D2 (W/L)',
-      'D3 (Tebal)',
-      'Panjang (dLen)',
-      'D4 (Faktor)',
-      'Qty',
-      'Satuan',
-      'Berat Tonase (kg)',
-      'Harga Satuan (Rp)',
-      'Total Biaya (Rp)',
-    ]);
-
-    let rowPointer = 5;
-    categories.forEach((cat) => {
-      const catItems = workItems.filter((i) => i.categoryId === cat.id);
-      if (catItems.length === 0) return;
-
-      // Category Banner Row
-      values.push([
-        `${cat.code} - ${cat.name.toUpperCase()}`,
-        '', '', '', '', '', '', '', '', '', '', '', '', '', '',
-      ]);
-      rowPointer++;
-
-      catItems.forEach((it) => {
-        const isArea = it.isAreaHeader || it.itemLevel === 1;
-        const isSub = it.itemLevel === 2;
-
-        let descText = it.description;
-        if (isArea && !descText.includes('[AREA]')) {
-          descText = `[AREA] ${descText}`;
-        } else if (isSub && !descText.includes('[SUB-SYSTEM]')) {
-          descText = `[SUB-SYSTEM] ${descText}`;
-        }
-
-        const r = rowPointer;
-        // Generate weight formula in cell M (Column 13)
-        let weightFormula = '';
-        const matType = (it.type || '').toUpperCase();
-        if (matType.startsWith('PL') || matType.includes('PLATE') || matType.includes('PELAT')) {
-          weightFormula = `=F${r}*G${r}*H${r}*0.00000785*K${r}`;
-        } else if (matType.startsWith('PP') || matType.includes('PIPE') || matType.includes('PIPA')) {
-          weightFormula = `=(G${r}-H${r})*H${r}*0.0246615*(IF(I${r}>0,I${r}/1000,IF(F${r}>100,F${r}/1000,6)))*IF(J${r}>0,J${r},K${r})`;
-        } else if (matType.startsWith('RB') || matType.includes('ROUND') || matType.includes('AS ')) {
-          weightFormula = `=0.006165*F${r}*F${r}*(IF(I${r}>0,I${r}/1000,6))*IF(J${r}>0,J${r},K${r})`;
-        } else if (matType.startsWith('EA') || matType.startsWith('L') || matType.includes('ANGLE') || matType.includes('SIKU')) {
-          weightFormula = `=(F${r}+IF(G${r}>0,G${r},F${r})-H${r})*H${r}*0.00785*(IF(I${r}>0,I${r}/1000,6))*IF(J${r}>0,J${r},K${r})`;
-        } else {
-          weightFormula = it.weightKg ? String(it.weightKg) : '';
-        }
-
-        const totalCostFormula = it.unitPrice ? `=K${r}*N${r}` : (it.totalPrice ? String(it.totalPrice) : '');
-
-        values.push([
-          it.itemNo || '',
-          cat.name,
-          descText,
-          it.notes || '',
-          it.type || '',
-          it.d1 ? Number(it.d1) || it.d1 : '',
-          it.d2 ? Number(it.d2) || it.d2 : '',
-          it.d3 ? Number(it.d3) || it.d3 : '',
-          it.dLen ? Number(it.dLen) || it.dLen : '',
-          it.d4 ? Number(it.d4) || it.d4 : '',
-          it.qty !== undefined && it.qty !== null ? it.qty : '',
-          it.unit || '',
-          weightFormula,
-          it.unitPrice || '',
-          totalCostFormula,
-        ]);
-        rowPointer++;
-      });
-    });
-
-    // 3. Write Values to Spreadsheet
-    await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
-        sheetTitle
-      )}!A1:O${values.length}?valueInputOption=USER_ENTERED`,
-      {
-        method: 'PUT',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          values,
-        }),
-      }
+    const { values: tableRows, areaRowIndices, categoryRowIndices } = buildRepairListRows(
+      categories,
+      workItems,
+      4
     );
+    const allMainValues = [...bannerRows, ...tableRows];
+    const lastDataRow = Math.max(5, allMainValues.length);
 
-    // 4. Format Styles (Corporate Forest Green #03442C Headers, Auto-resizing)
-    try {
-      await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`, {
+    // Prepare Summary Tab Values with live formulas referencing 'Repair List & RAB'
+    const leafItems = getMeasurableLeafItems(workItems);
+    const totalLeafCost = leafItems.reduce((sum, i) => sum + (i.totalPrice || 0), 0);
+    const summaryValues: (string | number)[][] = [
+      [`RINGKASAN PROYEK & INFO KAPAL - ${(vessel.name || '').toUpperCase()}`],
+      [],
+      ['Parameter', 'Nilai', '', 'Metrik RAB & Teknis', 'Nilai Live Formula', 'Keterangan'],
+      ['Nama Kapal', vessel.name || '-', '', 'Total Item Pekerjaan (Aktif)', countWorkItems(workItems), 'Mengikuti aturan hirarki Qty/Satuan'],
+      ['No. Proyek', vessel.projectNo || '-', '', 'Total Tonase Baja (kg)', `=SUM('${mainSheetTitle}'!M5:M${lastDataRow})`, 'Otomatis terhitung dari sheet Repair List'],
+      ['Pemilik (Owner)', vessel.companyOwner || '-', '', 'Total Biaya Dasar (DPP)', `=SUM('${mainSheetTitle}'!O5:O${lastDataRow})`, `Referensi awal: Rp ${totalLeafCost.toLocaleString('id-ID')}`],
+      ['Klasifikasi', vessel.classification || '-', '', 'Overhead / Margin (5%)', '=E6*0.05', 'Estimasi standar galangan'],
+      ['Tipe Kapal', vessel.vesselType || '-', '', 'PPN (11%)', '=(E6+E7)*0.11', 'Pajak Pertambahan Nilai'],
+      ['Dimensi Utama', vessel.dimension || '-', '', 'Grand Total (Estimasi)', '=E6+E7+E8', 'Total RAB termasuk pajak'],
+      ['Tanggal Docking', schedule?.dockingDate || '-', '', '', '', ''],
+      ['Tanggal Undocking', schedule?.undockingDate || '-', '', '', '', ''],
+      ['Lokasi Dock', schedule?.dockingPosition || '-', '', '', '', ''],
+    ];
+
+    const dataUpdates: any[] = [
+      {
+        range: `'${mainSheetTitle}'!A1:Q${allMainValues.length}`,
+        values: allMainValues,
+      },
+      {
+        range: `'${summarySheetTitle}'!A1:F${summaryValues.length}`,
+        values: summaryValues,
+      },
+    ];
+
+    if (opnameItems && opnameItems.length > 0) {
+      const opnameBanner: (string | number)[][] = [
+        [`OPNAME & VERIFIKASI PROGRES - ${(vessel.name || 'KAPAL').toUpperCase()}`],
+        [`Disinkronkan: ${new Date().toLocaleString('id-ID')} | Edit progres/keterangan dan tarik kembali ke aplikasi.`],
+        [],
+      ];
+      const { values: opnameRows } = buildRepairListRows(categories, opnameItems, 4);
+      dataUpdates.push({
+        range: `'${opnameSheetTitle}'!A1:Q${opnameBanner.length + opnameRows.length}`,
+        values: [...opnameBanner, ...opnameRows],
+      });
+    }
+
+    // 3. Batch Write Values
+    const writeRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
+      {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          requests: [
-            // Merge Title Row 1
-            {
-              mergeCells: {
-                range: { sheetId: 0, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 15 },
-                mergeType: 'MERGE_ALL',
-              },
-            },
-            // Style Title Row 1 (#03442C, White Bold Text)
-            {
-              repeatCell: {
-                range: { sheetId: 0, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 15 },
-                cell: {
-                  userEnteredFormat: {
-                    backgroundColor: { red: 0.012, green: 0.267, blue: 0.173 }, // #03442C
-                    horizontalAlignment: 'CENTER',
-                    verticalAlignment: 'MIDDLE',
-                    textFormat: { foregroundColor: { red: 1, green: 1, blue: 1 }, bold: true, fontSize: 13 },
-                  },
-                },
-                fields: 'userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,verticalAlignment)',
-              },
-            },
-            // Style Header Row 4 (#03442C)
-            {
-              repeatCell: {
-                range: { sheetId: 0, startRowIndex: 3, endRowIndex: 4, startColumnIndex: 0, endColumnIndex: 15 },
-                cell: {
-                  userEnteredFormat: {
-                    backgroundColor: { red: 0.012, green: 0.267, blue: 0.173 }, // #03442C
-                    horizontalAlignment: 'CENTER',
-                    verticalAlignment: 'MIDDLE',
-                    wrapStrategy: 'WRAP',
-                    textFormat: { foregroundColor: { red: 1, green: 1, blue: 1 }, bold: true, fontSize: 9 },
-                  },
-                },
-                fields: 'userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,verticalAlignment,wrapStrategy)',
-              },
-            },
-          ],
+          valueInputOption: 'USER_ENTERED',
+          data: dataUpdates,
         }),
+      }
+    );
+
+    if (!writeRes.ok) {
+      const err = await writeRes.json().catch(() => ({}));
+      this.handleSheetsHttpError(writeRes.status, err, 'Spreadsheet dibuat tetapi gagal mengisi baris awal.');
+    }
+
+    // 4. Format Styles & Column Widths (Corporate Forest Green #03442C)
+    try {
+      const columnWidths = [70, 140, 290, 180, 130, 75, 75, 75, 85, 75, 70, 75, 115, 130, 145, 170, 90];
+      const formatRequests: any[] = [
+        {
+          mergeCells: {
+            range: { sheetId: 0, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 17 },
+            mergeType: 'MERGE_ALL',
+          },
+        },
+        {
+          mergeCells: {
+            range: { sheetId: 0, startRowIndex: 1, endRowIndex: 2, startColumnIndex: 0, endColumnIndex: 17 },
+            mergeType: 'MERGE_ALL',
+          },
+        },
+        {
+          repeatCell: {
+            range: { sheetId: 0, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 17 },
+            cell: {
+              userEnteredFormat: {
+                backgroundColor: { red: 0.012, green: 0.267, blue: 0.173 },
+                horizontalAlignment: 'CENTER',
+                verticalAlignment: 'MIDDLE',
+                textFormat: { foregroundColor: { red: 1, green: 1, blue: 1 }, bold: true, fontSize: 12 },
+              },
+            },
+            fields: 'userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,verticalAlignment)',
+          },
+        },
+        {
+          repeatCell: {
+            range: { sheetId: 0, startRowIndex: 3, endRowIndex: 4, startColumnIndex: 0, endColumnIndex: 17 },
+            cell: {
+              userEnteredFormat: {
+                backgroundColor: { red: 0.012, green: 0.267, blue: 0.173 },
+                horizontalAlignment: 'CENTER',
+                verticalAlignment: 'MIDDLE',
+                wrapStrategy: 'WRAP',
+                textFormat: { foregroundColor: { red: 1, green: 1, blue: 1 }, bold: true, fontSize: 9 },
+              },
+            },
+            fields: 'userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,verticalAlignment,wrapStrategy)',
+          },
+        },
+        // Currency format on Harga Satuan (N) & Total Biaya (O)
+        {
+          repeatCell: {
+            range: { sheetId: 0, startRowIndex: 4, endRowIndex: lastDataRow + 20, startColumnIndex: 13, endColumnIndex: 15 },
+            cell: {
+              userEnteredFormat: {
+                numberFormat: { type: 'NUMBER', pattern: '#,##0' },
+              },
+            },
+            fields: 'userEnteredFormat.numberFormat',
+          },
+        },
+        // Tonnage format on M
+        {
+          repeatCell: {
+            range: { sheetId: 0, startRowIndex: 4, endRowIndex: lastDataRow + 20, startColumnIndex: 12, endColumnIndex: 13 },
+            cell: {
+              userEnteredFormat: {
+                numberFormat: { type: 'NUMBER', pattern: '#,##0.00' },
+              },
+            },
+            fields: 'userEnteredFormat.numberFormat',
+          },
+        },
+        ...columnWidths.map((pixelSize, idx) => ({
+          updateDimensionProperties: {
+            range: { sheetId: 0, dimension: 'COLUMNS', startIndex: idx, endIndex: idx + 1 },
+            properties: { pixelSize },
+            fields: 'pixelSize',
+          },
+        })),
+        // Summary Sheet Header Style
+        {
+          repeatCell: {
+            range: { sheetId: 1, startRowIndex: 2, endRowIndex: 3, startColumnIndex: 0, endColumnIndex: 6 },
+            cell: {
+              userEnteredFormat: {
+                backgroundColor: { red: 0.012, green: 0.267, blue: 0.173 },
+                textFormat: { foregroundColor: { red: 1, green: 1, blue: 1 }, bold: true, fontSize: 10 },
+              },
+            },
+            fields: 'userEnteredFormat(backgroundColor,textFormat)',
+          },
+        },
+        {
+          repeatCell: {
+            range: { sheetId: 1, startRowIndex: 5, endRowIndex: 9, startColumnIndex: 4, endColumnIndex: 5 },
+            cell: {
+              userEnteredFormat: {
+                numberFormat: { type: 'CURRENCY', pattern: '"Rp"#,##0' },
+                textFormat: { bold: true },
+              },
+            },
+            fields: 'userEnteredFormat(numberFormat,textFormat)',
+          },
+        },
+      ];
+
+      categoryRowIndices.forEach((rowIdx) => {
+        formatRequests.push({
+          repeatCell: {
+            range: { sheetId: 0, startRowIndex: rowIdx, endRowIndex: rowIdx + 1, startColumnIndex: 0, endColumnIndex: 17 },
+            cell: {
+              userEnteredFormat: {
+                backgroundColor: { red: 0.87, green: 0.94, blue: 0.9 },
+                textFormat: { bold: true, fontSize: 10 },
+              },
+            },
+            fields: 'userEnteredFormat(backgroundColor,textFormat)',
+          },
+        });
+      });
+
+      areaRowIndices.forEach((rowIdx) => {
+        formatRequests.push({
+          repeatCell: {
+            range: { sheetId: 0, startRowIndex: rowIdx, endRowIndex: rowIdx + 1, startColumnIndex: 0, endColumnIndex: 17 },
+            cell: {
+              userEnteredFormat: {
+                backgroundColor: { red: 0.95, green: 0.97, blue: 0.96 },
+                textFormat: { bold: true },
+              },
+            },
+            fields: 'userEnteredFormat(backgroundColor,textFormat)',
+          },
+        });
+      });
+
+      await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ requests: formatRequests }),
       });
     } catch (styleErr) {
       console.warn('Non-fatal error applying styles to Google Sheet', styleErr);
     }
 
-    const linked: LinkedSpreadsheet = {
+    const availableSheets = sheetsPayload.map((s) => s.properties.title);
+    return {
       spreadsheetId,
       spreadsheetUrl,
       title,
-      sheetName: sheetTitle,
+      sheetName: mainSheetTitle,
+      availableSheets,
       lastSyncedAt: new Date().toISOString(),
       totalRows: workItems.length,
     };
-
-    return linked;
   }
 
   /**
-   * Read raw values from Google Spreadsheet with OAuth and Link-Shared fallback
+   * Read raw values from Google Spreadsheet with OAuth + metadata + Link-Shared fallback
    */
-  public async fetchSpreadsheetRawData(spreadsheetId: string, sheetName?: string): Promise<{ sheetTitle: string; rows: string[][] }> {
+  public async fetchSpreadsheetRawData(
+    spreadsheetId: string,
+    sheetName?: string
+  ): Promise<{
+    documentTitle: string;
+    sheetTitle: string;
+    availableSheets: string[];
+    rows: string[][];
+  }> {
     const token = await getGoogleAccessToken();
 
-    // Strategy 1: If OAuth token is available, attempt official Google Sheets API v4
+    // Strategy 1: Official Google Sheets API v4 with Bearer token
     if (token) {
+      let documentTitle = `Spreadsheet (${spreadsheetId.slice(0, 8)})`;
+      let availableSheets: string[] = [];
+      let targetSheet = sheetName;
+
       try {
-        let targetSheet = sheetName;
-        if (!targetSheet) {
-          const metaRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}`, {
-            headers: { Authorization: `Bearer ${token}` },
-          });
-          if (metaRes.ok) {
-            const meta = await metaRes.json();
-            targetSheet = meta.sheets?.[0]?.properties?.title || 'Sheet1';
-          }
+        const meta = await this.fetchSpreadsheetMetadata(spreadsheetId);
+        documentTitle = meta.documentTitle;
+        availableSheets = meta.sheets.map((s) => s.title);
+        if (!targetSheet || (availableSheets.length > 0 && !availableSheets.includes(targetSheet))) {
+          targetSheet = availableSheets[0];
         }
 
         if (targetSheet) {
-          const range = encodeURIComponent(`${targetSheet}!A1:Z5000`);
+          const safeSheetRef = `'${targetSheet.replace(/'/g, "''")}'!A1:Z5000`;
           const valRes = await fetch(
-            `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}?valueRenderOption=FORMATTED_VALUE`,
+            `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+              safeSheetRef
+            )}?valueRenderOption=FORMATTED_VALUE`,
             {
               headers: { Authorization: `Bearer ${token}` },
             }
           );
 
-          if (valRes.ok) {
-            const data = await valRes.json();
-            const rows: string[][] = (data.values || []).map((row: any[]) =>
-              row.map((cell) => (cell !== null && cell !== undefined ? String(cell).trim() : ''))
-            );
-            if (rows.length > 0) {
-              return { sheetTitle: targetSheet, rows };
-            }
+          if (!valRes.ok) {
+            const err = await valRes.json().catch(() => ({}));
+            this.handleSheetsHttpError(valRes.status, err, 'Gagal membaca nilai sel dari Google Sheets.');
           }
+
+          const data = await valRes.json();
+          const rows: string[][] = (data.values || []).map((row: any[]) =>
+            row.map((cell) => (cell !== null && cell !== undefined ? String(cell).trim() : ''))
+          );
+          return { documentTitle, sheetTitle: targetSheet, availableSheets, rows };
         }
-      } catch (apiErr) {
+      } catch (apiErr: any) {
+        if (String(apiErr?.message || '').includes('Sesi izin Google Sheets')) {
+          throw apiErr;
+        }
         console.warn('API fetch attempt failed, trying link-shared fallback:', apiErr);
       }
     }
 
-    // Strategy 2: Link-Shared / Web CSV Exporter fallback (Works seamlessly with any shared Google Sheet)
+    // Strategy 2: Link-Shared / Web CSV Exporter fallback (only works for public "Anyone with link" sheets)
     try {
       const gvizUrl = `https://docs.google.com/spreadsheets/d/${spreadsheetId}/gviz/tq?tqx=out:csv${
         sheetName ? `&sheet=${encodeURIComponent(sheetName)}` : ''
@@ -359,7 +690,6 @@ export class GoogleSheetsService {
       if (exportRes.ok) {
         const text = await exportRes.text();
         if (text && !text.includes('<!DOCTYPE html>') && text.length > 10) {
-          // Parse CSV rows
           const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
           const rows = lines.map((line) => {
             const cells: string[] = [];
@@ -386,7 +716,13 @@ export class GoogleSheetsService {
           });
 
           if (rows.length > 0) {
-            return { sheetTitle: sheetName || 'Google Sheet', rows };
+            const tabTitle = sheetName || 'Sheet Utama';
+            return {
+              documentTitle: `Shared Sheet (${spreadsheetId.slice(0, 8)})`,
+              sheetTitle: tabTitle,
+              availableSheets: sheetName ? [sheetName] : [],
+              rows,
+            };
           }
         }
       }
@@ -394,16 +730,12 @@ export class GoogleSheetsService {
       console.warn('CSV export fallback failed:', csvErr);
     }
 
-    // If both failed
     if (!token) {
       throw new Error(
-        'Tidak dapat mengakses Google Spreadsheet. Pastikan Spreadsheet disetel ke "Siapa saja yang memiliki link dapat melihat" atau login dengan Google.'
-      );
-    } else {
-      throw new Error(
-        'Izin akses Google Sheets diperlukan atau spreadsheet tidak ditemukan. Silakan klik "Sign in with Google" untuk memberikan izin akses.'
+        'Tidak dapat mengakses Google Spreadsheet. Silakan klik "Sign in with Google" atau pastikan akses spreadsheet disetel ke publik.'
       );
     }
+    throw new Error('Spreadsheet tidak ditemukan atau Anda tidak memiliki izin akses.');
   }
 
   /**
@@ -411,17 +743,19 @@ export class GoogleSheetsService {
    */
   public async pullAndParseWorkItems(
     spreadsheetId: string,
-    projectId: string,
+    _projectId: string,
     categories: WorkCategory[],
     sheetName?: string
   ) {
-    const { sheetTitle, rows } = await this.fetchSpreadsheetRawData(spreadsheetId, sheetName);
+    const { documentTitle, sheetTitle, availableSheets, rows } = await this.fetchSpreadsheetRawData(
+      spreadsheetId,
+      sheetName
+    );
 
     if (rows.length === 0) {
       throw new Error('Google Spreadsheet kosong atau tidak memiliki data baris.');
     }
 
-    // Convert 2D rows to a virtual CSV-like format to feed our unified robust parseImportFile parser
     const csvContent = rows
       .map((row) =>
         row
@@ -436,12 +770,16 @@ export class GoogleSheetsService {
       .join('\n');
 
     const virtualFile = new File([csvContent], `${sheetTitle}.csv`, { type: 'text/csv' });
+    const { parseImportFile } = await import('../utils/fileImport');
     const parseResult = await parseImportFile(virtualFile, categories);
 
     return {
+      documentTitle,
       sheetTitle,
+      availableSheets,
       parseResult,
       rawRowCount: rows.length,
+      previewRows: rows.slice(0, 25),
     };
   }
 
@@ -452,131 +790,82 @@ export class GoogleSheetsService {
     spreadsheetId: string,
     sheetName: string,
     categories: WorkCategory[],
-    workItems: WorkItem[]
-  ): Promise<{ updatedCells: number }> {
+    workItems: WorkItem[],
+    vessel?: VesselSpec
+  ): Promise<{ updatedCells: number; targetSheetName: string }> {
     const token = await getGoogleAccessToken();
     if (!token) {
-      throw new Error('Autentikasi Google diperlukan. Silakan login ke akun Google.');
+      throw new Error('Autentikasi Google diperlukan. Silakan masuk kembali dengan akun Google.');
     }
 
-    const values: (string | number)[][] = [];
+    // Verify target sheet exists from live metadata (never assume tab names)
+    const meta = await this.fetchSpreadsheetMetadata(spreadsheetId);
+    const availableTitles = meta.sheets.map((s) => s.title);
+    const targetSheet = availableTitles.includes(sheetName)
+      ? sheetName
+      : availableTitles[0] || 'Repair List & RAB';
 
-    // Header Row
-    values.push([
-      'No. Item',
-      'Kategori',
-      'Deskripsi Pekerjaan',
-      'Keterangan',
-      'Material / Spesifikasi',
-      'D1 (L/P)',
-      'D2 (W/L)',
-      'D3 (Tebal)',
-      'Panjang (dLen)',
-      'D4 (Faktor)',
-      'Qty',
-      'Satuan',
-      'Berat Tonase (kg)',
-      'Harga Satuan (Rp)',
-      'Total Biaya (Rp)',
-    ]);
+    const escapedTab = `'${targetSheet.replace(/'/g, "''")}'`;
+    const { values } = buildRepairListRows(categories, workItems, 4);
 
-    let rowPointer = 5;
-    categories.forEach((cat) => {
-      const catItems = workItems.filter((i) => i.categoryId === cat.id);
-      if (catItems.length === 0) return;
+    // Clear old table contents starting at Row 4
+    const clearRange = encodeURIComponent(`${escapedTab}!A4:Q${Math.max(values.length + 30, 800)}`);
+    const clearRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${clearRange}:clear`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    );
 
-      // Category Banner Row
-      values.push([
-        `${cat.code} - ${cat.name.toUpperCase()}`,
-        '', '', '', '', '', '', '', '', '', '', '', '', '', '',
-      ]);
-      rowPointer++;
+    if (!clearRes.ok) {
+      const err = await clearRes.json().catch(() => ({}));
+      this.handleSheetsHttpError(clearRes.status, err, 'Gagal membersihkan rentang sel sebelum sinkronisasi.');
+    }
 
-      catItems.forEach((it) => {
-        const isArea = it.isAreaHeader || it.itemLevel === 1;
-        const isSub = it.itemLevel === 2;
+    const dataUpdates: any[] = [
+      {
+        range: `${escapedTab}!A4:Q${3 + values.length}`,
+        values,
+      },
+    ];
 
-        let descText = it.description;
-        if (isArea && !descText.includes('[AREA]')) {
-          descText = `[AREA] ${descText}`;
-        } else if (isSub && !descText.includes('[SUB-SYSTEM]')) {
-          descText = `[SUB-SYSTEM] ${descText}`;
-        }
-
-        const r = rowPointer;
-        let weightFormula = '';
-        const matType = (it.type || '').toUpperCase();
-        if (matType.startsWith('PL') || matType.includes('PLATE') || matType.includes('PELAT')) {
-          weightFormula = `=F${r}*G${r}*H${r}*0.00000785*K${r}`;
-        } else if (matType.startsWith('PP') || matType.includes('PIPE') || matType.includes('PIPA')) {
-          weightFormula = `=(G${r}-H${r})*H${r}*0.0246615*(IF(I${r}>0,I${r}/1000,IF(F${r}>100,F${r}/1000,6)))*IF(J${r}>0,J${r},K${r})`;
-        } else if (matType.startsWith('RB') || matType.includes('ROUND') || matType.includes('AS ')) {
-          weightFormula = `=0.006165*F${r}*F${r}*(IF(I${r}>0,I${r}/1000,6))*IF(J${r}>0,J${r},K${r})`;
-        } else if (matType.startsWith('EA') || matType.startsWith('L') || matType.includes('ANGLE') || matType.includes('SIKU')) {
-          weightFormula = `=(F${r}+IF(G${r}>0,G${r},F${r})-H${r})*H${r}*0.00785*(IF(I${r}>0,I${r}/1000,6))*IF(J${r}>0,J${r},K${r})`;
-        } else {
-          weightFormula = it.weightKg ? String(it.weightKg) : '';
-        }
-
-        const totalCostFormula = it.unitPrice ? `=K${r}*N${r}` : (it.totalPrice ? String(it.totalPrice) : '');
-
-        values.push([
-          it.itemNo || '',
-          cat.name,
-          descText,
-          it.notes || '',
-          it.type || '',
-          it.d1 ? Number(it.d1) || it.d1 : '',
-          it.d2 ? Number(it.d2) || it.d2 : '',
-          it.d3 ? Number(it.d3) || it.d3 : '',
-          it.dLen ? Number(it.dLen) || it.dLen : '',
-          it.d4 ? Number(it.d4) || it.d4 : '',
-          it.qty !== undefined && it.qty !== null ? it.qty : '',
-          it.unit || '',
-          weightFormula,
-          it.unitPrice || '',
-          totalCostFormula,
-        ]);
-        rowPointer++;
+    if (vessel) {
+      dataUpdates.push({
+        range: `${escapedTab}!A2:A2`,
+        values: [
+          [
+            `Kapal: ${vessel.name || '-'} | No. Proyek: ${vessel.projectNo || '-'} | Kelas: ${vessel.classification || '-'} | Owner: ${vessel.companyOwner || '-'} | Sync: ${new Date().toLocaleString('id-ID')}`,
+          ],
+        ],
       });
-    });
-
-    // Clear and write from A4
-    const range = encodeURIComponent(`${sheetName}!A4:O${Math.max(values.length + 10, 500)}`);
-    // First clear old contents
-    await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}:clear`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    }
 
     const updateRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
-        sheetName
-      )}!A4:O${3 + values.length}?valueInputOption=USER_ENTERED`,
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
       {
-        method: 'PUT',
+        method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          values,
+          valueInputOption: 'USER_ENTERED',
+          data: dataUpdates,
         }),
       }
     );
 
     if (!updateRes.ok) {
       const err = await updateRes.json().catch(() => ({}));
-      const msg = err.error?.message || '';
-      if (updateRes.status === 403 || msg.toLowerCase().includes('scope') || msg.toLowerCase().includes('permission')) {
-        clearGoogleAccessToken();
-        throw new Error('Izin akses Google Sheets diperlukan. Silakan klik "Sign in with Google" untuk memberikan izin.');
-      }
-      throw new Error(msg || 'Gagal mengirim pembaruan data ke Google Sheets.');
+      this.handleSheetsHttpError(updateRes.status, err, 'Gagal mengirim pembaruan data ke Google Sheets.');
     }
 
     const resData = await updateRes.json();
-    return { updatedCells: resData.updatedCells || values.length * 15 };
+    return {
+      updatedCells: resData.totalUpdatedCells || values.length * 17,
+      targetSheetName: targetSheet,
+    };
   }
 }
 

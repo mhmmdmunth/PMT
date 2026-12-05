@@ -17,8 +17,7 @@ import {
   ClipboardPaste,
 } from 'lucide-react';
 import { WorkCategory, WorkItem, VesselSpec, ProjectSchedule } from '../types';
-import { parseImportFile, parseClipboardTableText, ParseResult } from '../utils/fileImport';
-import { exportTemplate } from '../utils/excelExport';
+import type { ParseResult } from '../utils/fileImport';
 
 interface RepairListExcelImportModalProps {
   isOpen: boolean;
@@ -83,6 +82,7 @@ export const RepairListExcelImportModal: React.FC<RepairListExcelImportModalProp
     setParseResult(null);
 
     try {
+      const { parseImportFile } = await import('../utils/fileImport');
       const res = await parseImportFile(file, categories, workItems);
       if (res.success && res.importedItems.length > 0) {
         setParseResult(res);
@@ -100,7 +100,7 @@ export const RepairListExcelImportModal: React.FC<RepairListExcelImportModalProp
     }
   };
 
-  const handlePasteProcess = () => {
+  const handlePasteProcess = async () => {
     if (!pastedText.trim()) {
       setParseError('Teks tempel (clipboard) kosong. Salin tabel dari Excel lalu tempel di sini.');
       return;
@@ -111,6 +111,7 @@ export const RepairListExcelImportModal: React.FC<RepairListExcelImportModalProp
     setParseResult(null);
 
     try {
+      const { parseClipboardTableText } = await import('../utils/fileImport');
       const res = parseClipboardTableText(pastedText, categories);
       if (res.success && res.importedItems.length > 0) {
         setParseResult(res);
@@ -134,6 +135,7 @@ export const RepairListExcelImportModal: React.FC<RepairListExcelImportModalProp
         const text = await navigator.clipboard.readText();
         if (text && text.trim()) {
           setPastedText(text);
+          const { parseClipboardTableText } = await import('../utils/fileImport');
           const res = parseClipboardTableText(text, categories);
           if (res.success && res.importedItems.length > 0) {
             setParseResult(res);
@@ -173,6 +175,7 @@ export const RepairListExcelImportModal: React.FC<RepairListExcelImportModalProp
 
   const handleDownloadTemplate = async () => {
     try {
+      const { exportTemplate } = await import('../utils/excelExport');
       await exportTemplate(categories, workItems, vessel?.name);
       if (onNotify) {
         onNotify('Template Excel 15-kolom resmi berhasil diunduh.');

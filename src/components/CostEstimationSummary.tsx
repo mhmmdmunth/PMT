@@ -34,6 +34,7 @@ import { TabExportImportButton } from './TabExportImportButton';
 import { MaterialCalculatorModal, CalculatedMaterialResult } from './MaterialCalculatorModal';
 import { getNextItemSequenceNumber } from '../utils/numberingUtils';
 import { notifyCloudDirty } from '../services/projectExtrasSync';
+import { countWorkItems, getMeasurableLeafIdSet } from '../utils/workItemCounting';
 
 interface DepartmentGroup {
   id: string;
@@ -72,6 +73,7 @@ interface CostEstimationSummaryProps {
   ppnPercent?: number;
   onPpnPercentChange?: (val: number) => void;
   embeddedInRabModule?: boolean;
+  onOpenGoogleSheetsSync?: () => void;
 }
 
 export const CostEstimationSummary: React.FC<CostEstimationSummaryProps> = React.memo(({
@@ -95,6 +97,7 @@ export const CostEstimationSummary: React.FC<CostEstimationSummaryProps> = React
   ppnPercent: controlledPpn,
   onPpnPercentChange,
   embeddedInRabModule = false,
+  onOpenGoogleSheetsSync,
 }) => {
   const [viewMode, setViewMode] = useState<'summary' | 'detailed'>('detailed');
   const [internalOverheadPercent, setInternalOverheadPercent] = useState<number>(() => {
@@ -458,14 +461,22 @@ export const CostEstimationSummary: React.FC<CostEstimationSummaryProps> = React
     });
   }, [workItems, selectedCategoryFilter, selectedDepartment, categories]);
 
+  const measurableLeafIdSet = useMemo(() => getMeasurableLeafIdSet(workItems), [workItems]);
+
   // Category breakdown summary calculation
   const categoryBreakdown = categories.map((cat) => {
     const items = workItems.filter((i) => i.categoryId === cat.id);
-    const tonnage = items.reduce((sum, item) => sum + (item.weightKg || 0), 0);
-    const subtotal = items.reduce((sum, item) => sum + (item.totalPrice || 0), 0);
+    const tonnage = items.reduce(
+      (sum, item) => sum + (measurableLeafIdSet.has(item.id) ? (item.weightKg || 0) : 0),
+      0
+    );
+    const subtotal = items.reduce(
+      (sum, item) => sum + (measurableLeafIdSet.has(item.id) ? (item.totalPrice || 0) : 0),
+      0
+    );
     return {
       category: cat,
-      itemsCount: items.length,
+      itemsCount: countWorkItems(items),
       tonnage,
       subtotal,
     };
@@ -1310,6 +1321,7 @@ export const CostEstimationSummary: React.FC<CostEstimationSummaryProps> = React
             onOpenImportModal={onOpenImportModal}
             onDownloadTemplate={onDownloadTemplate}
             onOpenFullModal={onOpenFullModal}
+            onOpenGoogleSheetsSync={onOpenGoogleSheetsSync}
           />
 
           <button
@@ -1602,9 +1614,16 @@ export const CostEstimationSummary: React.FC<CostEstimationSummaryProps> = React
                   const tree = getCategoryTreeNodes(categoryItems);
                   const isCatCollapsed = !!collapsedNodes[category.id];
 
-                  // Category Totals
-                  const categoryTonnage = categoryItems.reduce((sum, item) => sum + (item.weightKg || 0), 0);
-                  const categorySubtotal = categoryItems.reduce((sum, item) => sum + (item.totalPrice || 0), 0);
+                  // Category Totals (anti double-counting)
+                  const categoryCountableCount = countWorkItems(categoryItems);
+                  const categoryTonnage = categoryItems.reduce(
+                    (sum, item) => sum + (measurableLeafIdSet.has(item.id) ? (item.weightKg || 0) : 0),
+                    0
+                  );
+                  const categorySubtotal = categoryItems.reduce(
+                    (sum, item) => sum + (measurableLeafIdSet.has(item.id) ? (item.totalPrice || 0) : 0),
+                    0
+                  );
 
                   return (
                     <React.Fragment key={category.id}>
@@ -1638,7 +1657,7 @@ export const CostEstimationSummary: React.FC<CostEstimationSummaryProps> = React
                                 {category.code}. {category.name.toUpperCase()}
                               </span>
                               <span className="text-[11px] font-normal text-emerald-200 ml-1">
-                                ({categoryItems.length} item)
+                                ({categoryCountableCount} item)
                               </span>
                             </div>
 
@@ -2243,7 +2262,7 @@ export const CostEstimationSummary: React.FC<CostEstimationSummaryProps> = React
                   })}
                   <tr className="bg-slate-100/80 font-bold text-slate-900">
                     <td className="py-2.5 px-3">Total Biaya Dasar (Base Cost)</td>
-                    <td className="py-2.5 px-3 text-center">{workItems.length}</td>
+                    <td className="py-2.5 px-3 text-center">{countWorkItems(workItems)}</td>
                     <td className="py-2.5 px-3 text-right font-mono text-amber-900">
                       {TonnageCalculator.formatWeight(totalTonnage)}
                     </td>

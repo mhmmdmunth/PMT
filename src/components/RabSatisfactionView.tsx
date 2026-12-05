@@ -21,8 +21,15 @@ import {
   getItemPriceBasis,
   SatisfactionRabStatus,
 } from '../utils/rabHelpers';
-import { exportRabSatisfactionExcel, exportRabSatisfactionPdf } from '../utils/rabExport';
 import { notifyCloudDirty } from '../services/projectExtrasSync';
+import {
+  countWorkItems,
+  getCountableWorkUnits,
+  getMeasurableLeafIdSet,
+  getMeasurableLeafItems,
+  getUnitHasNote,
+  getUnitSatisfactionStatus,
+} from '../utils/workItemCounting';
 
 interface RabSatisfactionViewProps {
   categories: WorkCategory[];
@@ -169,26 +176,45 @@ export const RabSatisfactionView: React.FC<RabSatisfactionViewProps> = ({
     }
   };
 
+  const effectiveUnits = useMemo(() => getCountableWorkUnits(effectiveItems), [effectiveItems]);
+  const effectiveLeaves = useMemo(() => getMeasurableLeafItems(effectiveItems), [effectiveItems]);
+  const effectiveLeafIdSet = useMemo(() => getMeasurableLeafIdSet(effectiveItems), [effectiveItems]);
+
+  const resolveLeafStatus = (item: WorkItem): SatisfactionRabStatus => {
+    if (statusMap[item.id]) return statusMap[item.id];
+    const direct = deriveSatisfactionStatus(item, notesMap, statusMap);
+    if (direct !== 'Pending') return direct;
+    if (item.parentId && statusMap[item.parentId]) return statusMap[item.parentId];
+    return direct;
+  };
+
   const metrics = useMemo(() => {
     let acceptedCost = 0;
     let conditionalCost = 0;
     let pendingCost = 0;
-    let acceptedCount = 0;
-    let notedCount = 0;
+    let notedCost = 0;
 
-    effectiveItems.forEach((item) => {
+    effectiveLeaves.forEach((item) => {
       const cost = calculateSatisfactionItemCost(item, hasOpnameSource);
-      const st = deriveSatisfactionStatus(item, notesMap, statusMap);
-      if (notesMap[item.id] && notesMap[item.id].trim().length > 0) {
-        notedCount++;
+      const st = resolveLeafStatus(item);
+      if ((notesMap[item.id]?.trim()) || (item.parentId && notesMap[item.parentId]?.trim())) {
+        notedCost += cost;
       }
       if (st === 'Accepted') {
         acceptedCost += cost;
-        acceptedCount++;
       } else if (st === 'Conditional') {
         conditionalCost += cost;
       } else {
         pendingCost += cost;
+      }
+    });
+
+    let acceptedCount = 0;
+    let notedCount = 0;
+    effectiveUnits.forEach((unit) => {
+      if (getUnitHasNote(unit, notesMap)) notedCount++;
+      if (getUnitSatisfactionStatus(unit, notesMap, statusMap, deriveSatisfactionStatus) === 'Accepted') {
+        acceptedCount++;
       }
     });
 
@@ -198,13 +224,14 @@ export const RabSatisfactionView: React.FC<RabSatisfactionViewProps> = ({
         : scopeFilter === 'conditional'
         ? conditionalCost
         : scopeFilter === 'noted'
-        ? effectiveItems.reduce((sum, i) => (notesMap[i.id]?.trim() ? sum + calculateSatisfactionItemCost(i, hasOpnameSource) : sum), 0)
+        ? notedCost
         : acceptedCost + conditionalCost + pendingCost;
 
     const financials = computeFinancialTotals(activeBase, overheadPercent, ppnPercent);
     const acceptedFinancials = computeFinancialTotals(acceptedCost, overheadPercent, ppnPercent);
 
     return {
+      totalCountableItems: effectiveUnits.length,
       acceptedCost,
       conditionalCost,
       pendingCost,
@@ -213,13 +240,13 @@ export const RabSatisfactionView: React.FC<RabSatisfactionViewProps> = ({
       financials,
       acceptedFinancials,
     };
-  }, [effectiveItems, hasOpnameSource, notesMap, statusMap, scopeFilter, overheadPercent, ppnPercent]);
+  }, [effectiveUnits, effectiveLeaves, hasOpnameSource, notesMap, statusMap, scopeFilter, overheadPercent, ppnPercent]);
 
   const filteredItems = useMemo(() => {
     return effectiveItems.filter((item) => {
       if (selectedCategory !== 'all' && item.categoryId !== selectedCategory) return false;
 
-      const st = deriveSatisfactionStatus(item, notesMap, statusMap);
+      const st = resolveLeafStatus(item);
       if (scopeFilter === 'accepted' && st !== 'Accepted') return false;
       if (scopeFilter === 'conditional' && st !== 'Conditional') return false;
       if (scopeFilter === 'noted' && !(notesMap[item.id] && notesMap[item.id].trim())) return false;
@@ -240,27 +267,37 @@ export const RabSatisfactionView: React.FC<RabSatisfactionViewProps> = ({
 
   const categoryBreakdown = useMemo(() => {
     return sortedCategories.map((cat) => {
+      const catAllItems = effectiveItems.filter((i) => i.categoryId === cat.id);
       const catItems = filteredItems.filter((i) => i.categoryId === cat.id);
-      const totalCost = catItems.reduce((sum, i) => sum + calculateSatisfactionItemCost(i, hasOpnameSource), 0);
-      const acceptedItems = catItems.filter((i) => deriveSatisfactionStatus(i, notesMap, statusMap) === 'Accepted').length;
+      const catUnits = getCountableWorkUnits(catItems, catAllItems);
+
+      const totalCost = catItems.reduce(
+        (sum, i) => sum + (effectiveLeafIdSet.has(i.id) ? calculateSatisfactionItemCost(i, hasOpnameSource) : 0),
+        0
+      );
+      const acceptedItems = catUnits.filter(
+        (u) => getUnitSatisfactionStatus(u, notesMap, statusMap, deriveSatisfactionStatus) === 'Accepted'
+      ).length;
       const tonnage = catItems.reduce(
-        (sum, i) => sum + (hasOpnameSource ? getEffectiveOpnameWeightKg(i) : (i.weightKg || 0)),
+        (sum, i) =>
+          sum + (effectiveLeafIdSet.has(i.id) ? (hasOpnameSource ? getEffectiveOpnameWeightKg(i) : (i.weightKg || 0)) : 0),
         0
       );
 
       return {
         category: cat,
-        itemsCount: catItems.length,
+        itemsCount: catUnits.length,
         acceptedCount: acceptedItems,
         tonnage,
         totalCost,
       };
     });
-  }, [sortedCategories, filteredItems, hasOpnameSource, notesMap, statusMap]);
+  }, [sortedCategories, effectiveItems, filteredItems, effectiveLeafIdSet, hasOpnameSource, notesMap, statusMap]);
 
   const handleExportExcel = async () => {
     try {
       setIsExporting(true);
+      const { exportRabSatisfactionExcel } = await import('../utils/rabExport');
       await exportRabSatisfactionExcel({
         vessel,
         schedule,
@@ -284,6 +321,7 @@ export const RabSatisfactionView: React.FC<RabSatisfactionViewProps> = ({
   const handleExportPdf = async () => {
     try {
       setIsExporting(true);
+      const { exportRabSatisfactionPdf } = await import('../utils/rabExport');
       await exportRabSatisfactionPdf({
         vessel,
         schedule,
@@ -317,7 +355,7 @@ export const RabSatisfactionView: React.FC<RabSatisfactionViewProps> = ({
               Rincian Biaya Satisfaction Note (Serah Terima &amp; Owner Surveyor)
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Sumber volume: {hasOpnameSource ? 'Hasil Opname Aktual' : 'Repair List'} · {metrics.acceptedCount}/{effectiveItems.length} item berstatus Accepted · {metrics.notedCount} item memiliki catatan surveyor
+              Sumber volume: {hasOpnameSource ? 'Hasil Opname Aktual' : 'Repair List'} · {metrics.acceptedCount}/{metrics.totalCountableItems} item berstatus Accepted · {metrics.notedCount} item memiliki catatan surveyor
             </p>
           </div>
         </div>
@@ -387,7 +425,7 @@ export const RabSatisfactionView: React.FC<RabSatisfactionViewProps> = ({
             {TonnageCalculator.formatRupiah(metrics.acceptedCost)}
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
-            {metrics.acceptedCount} dari {effectiveItems.length} item disetujui
+            {metrics.acceptedCount} dari {metrics.totalCountableItems} item disetujui
           </div>
         </div>
 
@@ -404,7 +442,7 @@ export const RabSatisfactionView: React.FC<RabSatisfactionViewProps> = ({
         <div className="bg-white border border-slate-200 rounded-xl p-3.5">
           <div className="text-[11px] font-medium text-slate-500">Cakupan Catatan Surveyor</div>
           <div className="text-base font-bold text-slate-900 font-mono tabular-nums mt-1">
-            {metrics.notedCount} / {effectiveItems.length} Item
+            {metrics.notedCount} / {metrics.totalCountableItems} Item
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
             Tersinkron dengan tab Satisfaction Note
@@ -493,8 +531,10 @@ export const RabSatisfactionView: React.FC<RabSatisfactionViewProps> = ({
                   const catItems = filteredItems.filter((i) => i.categoryId === cat.id);
                   if (catItems.length === 0) return null;
 
+                  const catAllItems = effectiveItems.filter((i) => i.categoryId === cat.id);
+                  const catCountableCount = countWorkItems(catItems, catAllItems);
                   const catTotal = catItems.reduce(
-                    (sum, i) => sum + calculateSatisfactionItemCost(i, hasOpnameSource),
+                    (sum, i) => sum + (effectiveLeafIdSet.has(i.id) ? calculateSatisfactionItemCost(i, hasOpnameSource) : 0),
                     0
                   );
 
@@ -502,7 +542,7 @@ export const RabSatisfactionView: React.FC<RabSatisfactionViewProps> = ({
                     <React.Fragment key={cat.id}>
                       <tr className="bg-emerald-900 text-white font-bold text-xs">
                         <td colSpan={8} className="py-2 px-3">
-                          {cat.code}. {cat.name.toUpperCase()} ({catItems.length} item)
+                          {cat.code}. {cat.name.toUpperCase()} ({catCountableCount} item)
                         </td>
                         <td className="py-2 px-3 text-right font-mono tabular-nums text-amber-300 whitespace-nowrap">
                           {TonnageCalculator.formatRupiah(catTotal)}

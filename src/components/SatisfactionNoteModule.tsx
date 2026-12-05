@@ -1,8 +1,8 @@
 import React, { useEffect } from 'react';
 import { ClipboardCheck, Ship, Calendar, FileDown, CheckCircle2 } from 'lucide-react';
 import { WorkItem, WorkCategory, VesselSpec, ProjectSchedule } from '../types';
-import { generateSatisfactionNotePdf } from '../utils/pdfExport';
 import { notifyCloudDirty } from '../services/projectExtrasSync';
+import { countWorkItems } from '../utils/workItemCounting';
 
 interface SatisfactionNoteModuleProps {
   opnameItems: WorkItem[];
@@ -59,8 +59,9 @@ export const SatisfactionNoteModule: React.FC<SatisfactionNoteModuleProps> = ({
     });
   };
 
-  const handleExportPdf = () => {
-    generateSatisfactionNotePdf(vessel, schedule, categories, effectiveItems, notesMap);
+  const handleExportPdf = async () => {
+    const { generateSatisfactionNotePdf } = await import('../utils/pdfExport');
+    await generateSatisfactionNotePdf(vessel, schedule, categories, effectiveItems, notesMap);
   };
 
   return (
@@ -176,7 +177,7 @@ export const SatisfactionNoteModule: React.FC<SatisfactionNoteModuleProps> = ({
               <div className="bg-[#0b2545] px-4 py-2.5 font-bold text-white text-xs flex items-center justify-between">
                 <span>Kategori {category.code}: {category.name}</span>
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-amber-300 font-bold">
-                  {categoryItems.length} Item
+                  {countWorkItems(categoryItems)} Item
                 </span>
               </div>
               <div className="overflow-x-auto scrollbar-thin">

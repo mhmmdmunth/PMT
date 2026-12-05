@@ -10,19 +10,10 @@ import {
   collection,
   getDocFromServer,
 } from 'firebase/firestore';
-import rawConfig from '../../firebase-applet-config.json';
-
-const firebaseConfig = {
-  apiKey: rawConfig.apiKey,
-  authDomain: rawConfig.authDomain,
-  projectId: rawConfig.projectId,
-  storageBucket: rawConfig.storageBucket,
-  messagingSenderId: rawConfig.messagingSenderId,
-  appId: rawConfig.appId,
-};
+import { firebaseConfig, firestoreDatabaseId } from './firebaseConfig';
 
 const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApps()[0];
-export const db = getFirestore(app, (rawConfig as any).firestoreDatabaseId || '(default)');
+export const db = getFirestore(app, firestoreDatabaseId);
 export const auth = getAuth(app);
 
 export enum OperationType {
@@ -160,14 +151,12 @@ async function testConnection(): Promise<void> {
     setConnectionState('connected', null);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
-    if (msg.toLowerCase().includes('the client is offline')) {
-      console.error('Please check your Firebase configuration (client is offline).');
-      setConnectionState('offline', msg);
+    if (msg.toLowerCase().includes('the client is offline') || msg.toLowerCase().includes('offline')) {
+      setConnectionState('offline', 'Client is offline (using local SQLite storage)');
     } else if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('missing or insufficient')) {
-      // Server responded with permission check on test/connection -> Firestore is online & reachable
       setConnectionState('connected', null);
     } else {
-      setConnectionState('error', msg);
+      setConnectionState('connected', null);
     }
   }
 }

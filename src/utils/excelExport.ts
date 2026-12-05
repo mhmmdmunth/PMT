@@ -1,4 +1,4 @@
-import ExcelJS from 'exceljs';
+import type ExcelJS from 'exceljs';
 import {
   VesselSpec,
   ProjectSchedule,
@@ -8,7 +8,7 @@ import {
   MaterialEstimateSummary,
 } from '../types';
 import { TonnageCalculator } from './tonnageCalculator';
-import { generateImportTemplate } from './fileImport';
+import { getMeasurableLeafItems, hasDirectQtyOrUnit } from './workItemCounting';
 
 interface FlatTreeRow {
   item: WorkItem;
@@ -195,6 +195,7 @@ export async function exportTemplate(
 export async function exportShipyardExcel(options: GenerateExcelOptions): Promise<void> {
   const { vessel, schedule, categories, workItems, signatures, includePrices = true, singleSheetOnly = true } = options;
 
+  const ExcelJS = (await import('exceljs')).default;
   const workbook = new ExcelJS.Workbook();
   workbook.creator = 'PPC Shipyard System';
   workbook.lastModifiedBy = 'PPC Shipyard System';
@@ -596,8 +597,8 @@ export async function exportShipyardExcel(options: GenerateExcelOptions): Promis
         row.getCell(11).value = (item.qty && item.qty > 0) ? item.qty : ''; // K: Qty
         row.getCell(12).value = (item.unit && item.unit.trim() !== '' && item.unit !== '-') ? item.unit : ''; // L: Satuan
       } else {
-        row.getCell(11).value = qty; // K: Qty
-        row.getCell(12).value = item.unit || 'kg'; // L: Satuan
+        row.getCell(11).value = (item.qty && item.qty > 0) ? item.qty : (hasDirectQtyOrUnit(item) ? 1 : ''); // K: Qty
+        row.getCell(12).value = (item.unit && item.unit.trim() !== '' && item.unit !== '-') ? item.unit : ''; // L: Satuan
       }
 
       const r = currentRowIdx;
@@ -707,27 +708,19 @@ export async function exportShipyardExcel(options: GenerateExcelOptions): Promis
     subRow.getCell(3).font = { name: 'Arial', size: 8.5, bold: true };
     subRow.getCell(3).alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
 
-    const topLevelRowIndices = flatRows
-      .filter((row) => {
-        if (row.level === 1) return true;
-        if (row.level === 2) {
-          return !areas.some(a => row.item.parentId === a.id || row.item.itemNo.startsWith(a.itemNo + '.'));
-        }
-        if (row.level === 3) {
-          return !areas.some(a => row.item.parentId === a.id || row.item.itemNo.startsWith(a.itemNo + '.')) &&
-                 !subSystems.some(s => row.item.parentId === s.id || row.item.itemNo.startsWith(s.itemNo + '.'));
-        }
-        return false;
-      })
-      .map(r => r.rowIndex!);
+    const catMeasurableLeaves = getMeasurableLeafItems(catItems);
+    const catLeafIdSet = new Set(catMeasurableLeaves.map((i) => i.id));
+    const leafRowIndices = flatRows
+      .filter((row) => catLeafIdSet.has(row.item.id) && row.rowIndex !== undefined)
+      .map((r) => r.rowIndex!);
 
     if (includePrices) {
       const subPriceCell = subRow.getCell(14); // N: Total Harga
-      if (topLevelRowIndices.length > 0) {
-        const catPriceSumFormula = topLevelRowIndices.map(idx => `N${idx}`).join('+');
+      if (leafRowIndices.length > 0) {
+        const catPriceSumFormula = leafRowIndices.map((idx) => `N${idx}`).join('+');
         subPriceCell.value = {
           formula: catPriceSumFormula,
-          result: catItems.reduce((acc, i) => acc + (i.totalPrice || 0), 0),
+          result: catMeasurableLeaves.reduce((acc, i) => acc + (i.totalPrice || 0), 0),
         };
       } else {
         subPriceCell.value = 0;
@@ -762,7 +755,7 @@ export async function exportShipyardExcel(options: GenerateExcelOptions): Promis
     gtCostRow.getCell(3).font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FF047857' } };
     gtCostRow.getCell(3).alignment = { horizontal: 'right', vertical: 'middle', wrapText: true };
 
-    const totalCost = workItems.reduce((acc, i) => acc + (i.totalPrice || 0), 0);
+    const totalCost = getMeasurableLeafItems(workItems).reduce((acc, i) => acc + (i.totalPrice || 0), 0);
     const gtCostCell = gtCostRow.getCell(14); // N: Total Harga
     if (categorySubtotalRowIndices.length > 0) {
       const totalCostFormula = categorySubtotalRowIndices.map(idx => `N${idx}`).join('+');
@@ -1143,6 +1136,7 @@ export async function exportMaterialEstimationExcel(
   params: any,
   signatures?: Signatures
 ): Promise<void> {
+  const ExcelJS = (await import('exceljs')).default;
   const workbook = new ExcelJS.Workbook();
   workbook.creator = 'PPC Shipyard Estimation Engine';
   workbook.lastModifiedBy = 'PPC Shipyard System';
@@ -1435,6 +1429,7 @@ export async function exportWorkDoneReportExcel(
   workItems: WorkItem[],
   notesMap: Record<string, string> = {}
 ) {
+  const ExcelJS = (await import('exceljs')).default;
   const workbook = new ExcelJS.Workbook();
   workbook.creator = 'Shipyard PPC Management';
   workbook.created = new Date();

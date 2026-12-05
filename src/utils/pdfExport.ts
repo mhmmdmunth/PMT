@@ -1,5 +1,4 @@
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import type jsPDFType from 'jspdf';
 import {
   VesselSpec,
   ProjectSchedule,
@@ -10,7 +9,15 @@ import {
 } from '../types';
 import { TonnageCalculator } from './tonnageCalculator';
 import { getItemLevel } from './numberingUtils';
-import { getResolvedVendorInfo } from '../components/OpnameVerificationTable';
+import { getResolvedVendorInfo } from './vendorHelper';
+import {
+  countWorkItems,
+  getCountableWorkUnits,
+  getMeasurableLeafIdSet,
+  getMeasurableLeafItems,
+  getUnitOpnamePercent,
+  isUnitOpnameVerified,
+} from './workItemCounting';
 
 export type PdfDocumentType = 'repair-list' | 'cost-estimation' | 'defect-survey';
 export type PdfOrientation = 'portrait' | 'landscape';
@@ -75,7 +82,11 @@ async function getAdaroLogo(): Promise<{ dataUrl: string; format: string } | nul
   return getBase64Image(ADARO_LOGO_SVG_DATA_URI);
 }
 
-export async function buildShipyardPdfDoc(options: GeneratePdfOptions): Promise<jsPDF> {
+export async function buildShipyardPdfDoc(options: GeneratePdfOptions): Promise<jsPDFType> {
+  const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
+    import('jspdf'),
+    import('jspdf-autotable'),
+  ]);
   const {
     vessel,
     schedule,
@@ -329,6 +340,7 @@ export async function buildShipyardPdfDoc(options: GeneratePdfOptions): Promise<
       ];
 
   const tableBody: any[] = [];
+  const measurableLeafIds = getMeasurableLeafIdSet(workItems);
   let grandTotalWeight = 0;
   let grandTotalCost = 0;
   const totalCols = isCostBoQ ? 15 : 13;
@@ -365,13 +377,15 @@ export async function buildShipyardPdfDoc(options: GeneratePdfOptions): Promise<
     const components = itemsInCat.filter((i) => getItemLevel(i, itemsInCat) === 3);
 
     // Helper to format row data
-    const formatItemRow = (item: WorkItem, level: 1 | 2 | 3, areaChildWeight?: number) => {
+    const formatItemRow = (item: WorkItem, level: 1 | 2 | 3, _areaChildWeight?: number) => {
       const weight = item.weightKg || 0;
       const cost = item.totalPrice || 0;
-      catWeight += weight;
-      catCost += cost;
-      grandTotalWeight += weight;
-      grandTotalCost += cost;
+      if (measurableLeafIds.has(item.id)) {
+        catWeight += weight;
+        catCost += cost;
+        grandTotalWeight += weight;
+        grandTotalCost += cost;
+      }
 
       // Format description with hierarchical indent
       let descText = item.description;
@@ -1025,7 +1039,11 @@ export interface GenerateBapoPdfOptions {
   currentUser?: { name: string; role: string };
 }
 
-export async function buildBapoPdfDoc(options: GenerateBapoPdfOptions): Promise<jsPDF> {
+export async function buildBapoPdfDoc(options: GenerateBapoPdfOptions): Promise<jsPDFType> {
+  const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
+    import('jspdf'),
+    import('jspdf-autotable'),
+  ]);
   const {
     vessel,
     schedule,
@@ -1147,23 +1165,28 @@ export async function buildBapoPdfDoc(options: GenerateBapoPdfOptions): Promise<
     return true;
   });
 
-  // Calculate Executive Statistics
+  // Calculate Executive Statistics using canonical hierarchical counting & leaf weight aggregation
+  const countableUnits = getCountableWorkUnits(filteredWorkItems, workItems);
+  const measurableLeaves = getMeasurableLeafItems(filteredWorkItems);
+
   let totalContractQty = 0;
   let totalOpnameQty = 0;
-  let verifiedItemsCount = 0;
-  let totalPercentSum = 0;
   let totalWeightKg = 0;
 
-  filteredWorkItems.forEach((w) => {
-    const isVerified = w.opnameStatus === 'Terverifikasi' || (w.opnamePercent || 0) >= 100;
-    if (isVerified) verifiedItemsCount++;
+  measurableLeaves.forEach((w) => {
     totalContractQty += Number(w.qty) || 0;
     totalOpnameQty += Number(w.opnameQty !== undefined && w.opnameQty !== null ? w.opnameQty : w.qty || 0);
-    totalPercentSum += Number(w.opnamePercent || (isVerified ? 100 : 0));
     totalWeightKg += Number(w.weightKg) || 0;
   });
 
-  const totalItems = filteredWorkItems.length;
+  let verifiedItemsCount = 0;
+  let totalPercentSum = 0;
+  countableUnits.forEach((unit) => {
+    if (isUnitOpnameVerified(unit)) verifiedItemsCount++;
+    totalPercentSum += getUnitOpnamePercent(unit);
+  });
+
+  const totalItems = countableUnits.length;
   const averageProgress = totalItems > 0 ? Math.round(totalPercentSum / totalItems) : 0;
   const verifiedPercent = totalItems > 0 ? Math.round((verifiedItemsCount / totalItems) * 100) : 0;
 
@@ -1201,10 +1224,15 @@ export async function buildBapoPdfDoc(options: GenerateBapoPdfOptions): Promise<
       );
       if (catItems.length === 0) return;
 
+      const fullCatContext = workItems.filter(
+        (item) => item.categoryId === cat.id || item.categoryId === cat.code
+      );
+      const catCountableCount = countWorkItems(catItems, fullCatContext);
+
       // Category Header Row
       fullTableRows.push([
         {
-          content: `KATEGORI ${cat.code}. ${cat.name.toUpperCase()} (${catItems.length} ITEM)`,
+          content: `KATEGORI ${cat.code}. ${cat.name.toUpperCase()} (${catCountableCount} ITEM)`,
           colSpan: 16,
           styles: {
             fillColor: [220, 252, 231], // emerald-100
@@ -1549,6 +1577,11 @@ export async function generateSatisfactionNotePdf(
     notesMap = maybeNotesMap;
   }
 
+  const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
+    import('jspdf'),
+    import('jspdf-autotable'),
+  ]);
+
   const doc = new jsPDF({
     orientation: 'landscape',
     unit: 'mm',
@@ -1864,6 +1897,10 @@ export async function generateWorkDoneReportPdf(
   workItems: WorkItem[],
   notesMap: Record<string, string> = {}
 ) {
+  const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
+    import('jspdf'),
+    import('jspdf-autotable'),
+  ]);
   const doc = new jsPDF({
     orientation: 'landscape',
     unit: 'mm',

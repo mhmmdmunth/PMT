@@ -35,6 +35,7 @@ import {
 import { ShipyardProject, UserProfile, VesselSpec, ProjectSchedule } from '../types';
 import { projectService } from '../services/projectService';
 import { CloudConnectionState } from '../services/firebaseSyncService';
+import { countWorkItems } from '../utils/workItemCounting';
 
 interface ProjectSelectionHubProps {
   currentUser: UserProfile | null;
@@ -647,6 +648,8 @@ export const ProjectSelectionHub: React.FC<ProjectSelectionHubProps> = ({
                       <img
                         src={proj.vessel.photoUrl}
                         alt={proj.vessel.name}
+                        loading="lazy"
+                        decoding="async"
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300 opacity-90"
                       />
                     ) : (
@@ -725,7 +728,12 @@ export const ProjectSelectionHub: React.FC<ProjectSelectionHubProps> = ({
                         />
                       </div>
                       <div className="flex items-center justify-between text-[11px] text-slate-400">
-                        <span>{proj.workItems?.length || 0} Uraian Pekerjaan</span>
+                        <span>
+                          {proj.workItems && proj.workItems.length > 0
+                            ? countWorkItems(proj.workItems)
+                            : proj.totalItemsCount || 0}{' '}
+                          Uraian Pekerjaan
+                        </span>
                         <span>{proj.defectSurveys?.length || 0} Data Kerusakan</span>
                       </div>
                     </div>

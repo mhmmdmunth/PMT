@@ -65,6 +65,7 @@ interface HeaderProps {
   currentProjectId?: string;
   onManualSave?: () => void;
   onOpenGoogleDriveModal?: () => void;
+  onOpenGoogleSheetsModal?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = React.memo(({
@@ -98,6 +99,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
   currentProjectId,
   onManualSave,
   onOpenGoogleDriveModal,
+  onOpenGoogleSheetsModal,
 }) => {
   const [isProjectDropdownOpen, setIsProjectDropdownOpen] = useState(false);
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
@@ -352,31 +354,18 @@ export const Header: React.FC<HeaderProps> = React.memo(({
               )}
 
               <div
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium border shadow-2xs min-h-[34px] cursor-default shrink-0 transition-colors duration-300 ease-in-out ${
-                  saveStatus === 'syncing'
-                    ? 'bg-sky-50 text-sky-900 border-sky-300'
-                    : 'bg-emerald-50/90 text-emerald-950 border-emerald-200'
-                }`}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium border shadow-2xs min-h-[34px] cursor-default shrink-0 bg-emerald-50/90 text-emerald-950 border-emerald-200"
                 title={`Semua perubahan otomatis tersimpan di SQLite lokal. ${
                   lastSavedTime
                     ? `Tersimpan pukul ${lastSavedTime.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
                     : ''
                 }`}
               >
-                {saveStatus === 'syncing' ? (
-                  <>
-                    <RefreshCw className="w-3.5 h-3.5 text-sky-600 animate-spin shrink-0" />
-                    <span className="font-bold text-sky-900">Menyinkron...</span>
-                  </>
-                ) : (
-                  <>
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-                    <span className="font-bold text-emerald-950 hidden sm:inline">Auto-Save</span>
-                    <span className="text-[10px] text-emerald-700 font-mono hidden xl:inline">
-                      ({lastSavedTime ? lastSavedTime.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : 'SQLite'})
-                    </span>
-                  </>
-                )}
+                <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+                <span className="font-bold text-emerald-950 hidden sm:inline">Auto-Save</span>
+                <span className="text-[10px] text-emerald-700 font-mono hidden xl:inline">
+                  ({lastSavedTime ? lastSavedTime.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : 'SQLite'})
+                </span>
               </div>
             </div>
 
@@ -410,6 +399,19 @@ export const Header: React.FC<HeaderProps> = React.memo(({
               <Database className="w-3.5 h-3.5 text-slate-500" />
               <span>Database</span>
             </button>
+
+            {/* Google Sheets Live Sync */}
+            {onOpenGoogleSheetsModal && (
+              <button
+                id="btn-google-sheets"
+                onClick={onOpenGoogleSheetsModal}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-950 text-xs font-bold rounded-xl border border-emerald-300 transition-all cursor-pointer min-h-[34px] shadow-2xs"
+                title="Google Sheets: Buka, Edit Langsung di Spreadsheet & Sinkronisasi Dua Arah"
+              >
+                <FileSpreadsheet className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span>Google Sheets</span>
+              </button>
+            )}
 
             {/* Google Drive Cloud Storage & File Manager */}
             {onOpenGoogleDriveModal && (

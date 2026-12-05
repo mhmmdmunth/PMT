@@ -19,6 +19,13 @@ import { CostEstimationSummary } from './CostEstimationSummary';
 import { RabOpnameView } from './RabOpnameView';
 import { RabSatisfactionView } from './RabSatisfactionView';
 import { notifyCloudDirty } from '../services/projectExtrasSync';
+import {
+  countWorkItems,
+  getCountableWorkUnits,
+  getMeasurableLeafItems,
+  getUnitSatisfactionStatus,
+  isUnitOpnameVerified,
+} from '../utils/workItemCounting';
 
 export type RabSubTab = 'repair-list' | 'opname' | 'satisfaction-note';
 
@@ -46,6 +53,7 @@ interface RabModuleProps {
   onNavigateToOpname?: () => void;
   onNavigateToSatisfactionNote?: () => void;
   onNotify?: (msg: string) => void;
+  onOpenGoogleSheetsSync?: () => void;
 }
 
 export const RabModule: React.FC<RabModuleProps> = ({
@@ -72,6 +80,7 @@ export const RabModule: React.FC<RabModuleProps> = ({
   onNavigateToOpname,
   onNavigateToSatisfactionNote,
   onNotify,
+  onOpenGoogleSheetsSync,
 }) => {
   const [activeSubTab, setActiveSubTab] = useState<RabSubTab>(() => {
     try {
@@ -158,19 +167,22 @@ export const RabModule: React.FC<RabModuleProps> = ({
 
   // Compute live comparative totals across all 3 RAB types
   const comparativeSummary = useMemo(() => {
-    // 1. Repair List
-    const repairBase = workItems.reduce((sum, item) => sum + (item.totalPrice || calculateRepairItemCost(item)), 0);
+    // 1. Repair List (biaya dari measurable leaves, jumlah item mengikuti aturan Qty/Satuan hierarkis)
+    const repairLeaves = getMeasurableLeafItems(workItems);
+    const repairBase = repairLeaves.reduce((sum, item) => sum + (item.totalPrice || calculateRepairItemCost(item)), 0);
     const repairTotals = computeFinancialTotals(repairBase, overheadPercent, ppnPercent);
+    const repairItemCount = countWorkItems(workItems);
 
     // 2. Opname
-    const opnameBase = opnameItems.reduce(
+    const opnameUnits = getCountableWorkUnits(opnameItems);
+    const opnameLeaves = getMeasurableLeafItems(opnameItems);
+    const opnameBase = opnameLeaves.reduce(
       (sum, item) => sum + calculateOpnameItemCost(item, { excludeRejected: true }),
       0
     );
     const opnameTotals = computeFinancialTotals(opnameBase, overheadPercent, ppnPercent);
-    const opnameVerifiedCount = opnameItems.filter(
-      (i) => i.opnameStatus === 'Terverifikasi' || (i.opnamePercent || 0) >= 100
-    ).length;
+    const opnameVerifiedCount = opnameUnits.filter(isUnitOpnameVerified).length;
+    const opnameItemCount = opnameUnits.length;
 
     // 3. Satisfaction Note
     const projectKey = vessel?.id || vessel?.projectNo || 'default';
@@ -187,30 +199,39 @@ export const RabModule: React.FC<RabModuleProps> = ({
 
     const hasOpnameSource = opnameItems.length > 0;
     const satItems = hasOpnameSource ? opnameItems : workItems;
+    const satUnits = getCountableWorkUnits(satItems);
+    const satLeaves = getMeasurableLeafItems(satItems);
+
     let satisfactionAcceptedBase = 0;
     let satisfactionTotalBase = 0;
-    let satisfactionAcceptedCount = 0;
 
-    satItems.forEach((item) => {
+    satLeaves.forEach((item) => {
       const c = calculateSatisfactionItemCost(item, hasOpnameSource);
       satisfactionTotalBase += c;
-      if (deriveSatisfactionStatus(item, notesMap, statusMap) === 'Accepted') {
+      const directStatus = deriveSatisfactionStatus(item, notesMap, statusMap);
+      const parentAccepted = item.parentId ? statusMap[item.parentId] === 'Accepted' : false;
+      if (directStatus === 'Accepted' || (parentAccepted && !statusMap[item.id])) {
         satisfactionAcceptedBase += c;
-        satisfactionAcceptedCount++;
       }
     });
+
+    const satisfactionAcceptedCount = satUnits.filter(
+      (u) => getUnitSatisfactionStatus(u, notesMap, statusMap, deriveSatisfactionStatus) === 'Accepted'
+    ).length;
 
     const satisfactionTotals = computeFinancialTotals(satisfactionTotalBase, overheadPercent, ppnPercent);
     const satisfactionAcceptedTotals = computeFinancialTotals(satisfactionAcceptedBase, overheadPercent, ppnPercent);
 
     return {
+      repairItemCount,
       repairTotals,
       opnameTotals,
       opnameVerifiedCount,
+      opnameItemCount,
       satisfactionTotals,
       satisfactionAcceptedTotals,
       satisfactionAcceptedCount,
-      satisfactionItemCount: satItems.length,
+      satisfactionItemCount: satUnits.length,
     };
   }, [workItems, opnameItems, vessel?.id, vessel?.projectNo, overheadPercent, ppnPercent, activeSubTab, hydrationTick]);
 
@@ -293,7 +314,7 @@ export const RabModule: React.FC<RabModuleProps> = ({
                 <span>1. RAB Repair List</span>
               </span>
               <span className="text-[11px] font-mono tabular-nums text-slate-500">
-                {workItems.length} item
+                {comparativeSummary.repairItemCount} item
               </span>
             </div>
             <div className="text-base font-bold text-slate-900 font-mono tabular-nums mt-2">
@@ -320,7 +341,7 @@ export const RabModule: React.FC<RabModuleProps> = ({
                 <span>2. RAB Opname</span>
               </span>
               <span className="text-[11px] font-mono tabular-nums text-slate-500">
-                {comparativeSummary.opnameVerifiedCount}/{opnameItems.length} verified
+                {comparativeSummary.opnameVerifiedCount}/{comparativeSummary.opnameItemCount} verified
               </span>
             </div>
             <div className="text-base font-bold text-slate-900 font-mono tabular-nums mt-2">
@@ -424,6 +445,7 @@ export const RabModule: React.FC<RabModuleProps> = ({
           onOverheadPercentChange={setOverheadPercent}
           ppnPercent={ppnPercent}
           onPpnPercentChange={setPpnPercent}
+          onOpenGoogleSheetsSync={onOpenGoogleSheetsSync}
           embeddedInRabModule={true}
         />
       )}

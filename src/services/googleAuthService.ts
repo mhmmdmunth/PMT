@@ -7,7 +7,7 @@ import {
   User,
   signOut,
 } from 'firebase/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
+import { firebaseConfig } from './firebaseConfig';
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 export const firebaseAuth = getAuth(app);
@@ -15,11 +15,6 @@ export const firebaseAuth = getAuth(app);
 export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/spreadsheets',
   'https://www.googleapis.com/auth/drive',
-  'https://www.googleapis.com/auth/drive.file',
-  'https://www.googleapis.com/auth/drive.readonly',
-  'https://www.googleapis.com/auth/drive.appdata',
-  'https://www.googleapis.com/auth/drive.activity',
-  'https://www.googleapis.com/auth/drive.metadata',
 ];
 
 export const createGoogleProvider = (): GoogleAuthProvider => {
@@ -27,14 +22,11 @@ export const createGoogleProvider = (): GoogleAuthProvider => {
   WORKSPACE_SCOPES.forEach((scope) => provider.addScope(scope));
   provider.setCustomParameters({
     prompt: 'select_account consent',
-    access_type: 'offline',
   });
   return provider;
 };
 
-// Flag to indicate if we are in the middle of a sign-in flow
-let isSigningIn = false;
-// In-memory access token cache (NEVER stored in localStorage as per Workspace Skill)
+// In-memory access token cache (NEVER stored in localStorage/sessionStorage)
 let cachedAccessToken: string | null = null;
 let cachedGoogleUser: User | null = null;
 
@@ -65,7 +57,6 @@ export const initGoogleAuth = (
 
 export const googleSignIn = async (): Promise<{ user: User; accessToken: string } | null> => {
   try {
-    isSigningIn = true;
     const provider = createGoogleProvider();
     const result = await signInWithPopup(firebaseAuth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
@@ -90,13 +81,16 @@ export const googleSignIn = async (): Promise<{ user: User; accessToken: string 
     }
     console.warn('Google Sign in warning:', error);
     throw error;
-  } finally {
-    isSigningIn = false;
   }
 };
 
 export const clearGoogleAccessToken = (): void => {
   cachedAccessToken = null;
+  authListeners.forEach((cb) => cb(cachedGoogleUser, null));
+};
+
+export const hasGoogleAccessToken = (): boolean => {
+  return Boolean(cachedAccessToken);
 };
 
 export const getGoogleAccessToken = async (): Promise<string | null> => {
