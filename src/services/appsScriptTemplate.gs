@@ -1,44 +1,154 @@
 /**
- * Google Apps Script / Google Sheets Integration Snippet
- * 
- * Salin kode Apps Script di bawah ini ke editor Google Spreadsheet Anda
- * (Extensions -> Apps Script) agar spreadsheet dapat terhubung dua arah
- * dengan aplikasi Shipyard Management Anda.
+ * Google Apps Script Two-Way Bridge for Shipyard Repair List & RAB
+ *
+ * Cara pasang:
+ * 1. Buka Google Spreadsheet -> Extensions -> Apps Script
+ * 2. Tempel seluruh kode ini ke Code.gs lalu Save
+ * 3. Klik Deploy -> New deployment -> Type: Web app
+ *    - Execute as: Me
+ *    - Who has access: Anyone
+ * 4. Salin URL Web App (https://script.google.com/macros/s/.../exec)
+ *    lalu tempel ke menu "Google Sheets" di aplikasi (tidak perlu login pop-up Firebase!)
  */
 
+function jsonOutput(payload) {
+  return ContentService.createTextOutput(JSON.stringify(payload)).setMimeType(
+    ContentService.MimeType.JSON
+  );
+}
+
+/**
+ * Dipanggil aplikasi web untuk membaca (Pull) isi Google Sheet secara langsung
+ */
+function doGet(e) {
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var params = (e && e.parameter) || {};
+    var sheets = ss.getSheets();
+    var availableSheets = sheets.map(function (s) {
+      return s.getName();
+    });
+
+    var requestedSheet = params.sheetName;
+    var sheet =
+      (requestedSheet && ss.getSheetByName(requestedSheet)) ||
+      ss.getSheetByName('Repair List & RAB') ||
+      sheets[0];
+
+    var rows = sheet.getDataRange().getDisplayValues();
+
+    return jsonOutput({
+      success: true,
+      spreadsheetId: ss.getId(),
+      spreadsheetUrl: ss.getUrl(),
+      documentTitle: ss.getName(),
+      sheetTitle: sheet.getName(),
+      availableSheets: availableSheets,
+      rows: rows,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    return jsonOutput({
+      success: false,
+      error: err && err.message ? err.message : String(err),
+    });
+  }
+}
+
+/**
+ * Dipanggil aplikasi web untuk mengirim (Push) pembaruan data ke Google Sheet
+ */
+function doPost(e) {
+  try {
+    var bodyText = e && e.postData && e.postData.contents ? e.postData.contents : '{}';
+    var data = JSON.parse(bodyText);
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+
+    if (data.action === 'push' && Array.isArray(data.rows)) {
+      var targetName = data.sheetName || 'Repair List & RAB';
+      var sheet = ss.getSheetByName(targetName) || ss.insertSheet(targetName);
+
+      // Siapkan banner judul & subtitle di baris 1-2 jika belum ada atau diperbarui
+      var rows = data.rows;
+      var colCount = rows.length > 0 ? Math.max(15, rows[0].length) : 17;
+
+      sheet.getRange(4, 1, Math.max(sheet.getMaxRows() - 3, 500), colCount).clearContent();
+
+      if (data.titleBanner) {
+        sheet.getRange(1, 1).setValue(data.titleBanner);
+      }
+      if (data.subtitleBanner) {
+        sheet.getRange(2, 1).setValue(data.subtitleBanner);
+      }
+
+      if (rows.length > 0) {
+        sheet.getRange(4, 1, rows.length, rows[0].length).setValues(rows);
+        sheet.setFrozenRows(4);
+        sheet
+          .getRange(4, 1, 1, rows[0].length)
+          .setBackground('#03442C')
+          .setFontColor('#FFFFFF')
+          .setFontWeight('bold');
+      }
+
+      return jsonOutput({
+        success: true,
+        spreadsheetId: ss.getId(),
+        spreadsheetUrl: ss.getUrl(),
+        documentTitle: ss.getName(),
+        targetSheetName: sheet.getName(),
+        updatedRows: rows.length,
+        updatedCells: rows.length * (rows[0] ? rows[0].length : 0),
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    return jsonOutput({
+      success: true,
+      spreadsheetId: ss.getId(),
+      documentTitle: ss.getName(),
+      message: 'Apps Script Web App aktif.',
+    });
+  } catch (err) {
+    return jsonOutput({
+      success: false,
+      error: err && err.message ? err.message : String(err),
+    });
+  }
+}
+
+/**
+ * Opsional: Mengirim notifikasi/data dari Google Sheet ke endpoint Vercel/Server
+ */
 function syncShipyardDataToApp() {
-  var spreadsheetId = SpreadsheetApp.getActiveSpreadsheet().getId();
-  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Repair List & RAB") || SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName('Repair List & RAB') || ss.getActiveSheet();
   var rows = sheet.getDataRange().getValues();
 
   var payload = {
-    secretKey: "shipyard_open_source_secret",
-    projectId: "proj-f049",
-    action: "push",
-    spreadsheetId: spreadsheetId,
+    projectId: 'proj-f049',
+    action: 'push',
+    spreadsheetId: ss.getId(),
     sheetName: sheet.getName(),
-    rows: rows
+    rows: rows,
   };
 
   var options = {
-    method: "post",
-    contentType: "application/json",
+    method: 'post',
+    contentType: 'application/json',
     payload: JSON.stringify(payload),
-    muteHttpExceptions: true
+    muteHttpExceptions: true,
   };
 
-  // Ganti URL di bawah ini dengan URL publik Cloud Run / Vercel aplikasi Anda
-  var appUrl = "https://pmtproject01.vercel.app/api/apps-script/sync";
+  // Pastikan project sudah di-push ke GitHub & ter-deploy di Vercel
+  var appUrl = 'https://pmtproject01.vercel.app/api/apps-script/sync';
   var response = UrlFetchApp.fetch(appUrl, options);
-  Logger.log(response.getContentText());
+  Logger.log('HTTP ' + response.getResponseCode() + ': ' + response.getContentText());
 }
 
 function setupShipyardTrigger() {
-  // Jalankan fungsi ini sekali untuk membuat trigger otomatis setiap kali edit spreadsheet
-  ScriptApp.newTrigger("syncShipyardDataToApp")
+  ScriptApp.newTrigger('syncShipyardDataToApp')
     .forSpreadsheet(SpreadsheetApp.getActive())
-    .onEdit(function(e) {
-      syncShipyardDataToApp();
-    })
+    .onEdit()
     .create();
 }

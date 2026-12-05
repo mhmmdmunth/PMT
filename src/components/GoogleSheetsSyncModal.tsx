@@ -17,6 +17,9 @@ import {
   Check,
   Eye,
   FolderSearch,
+  Copy,
+  Code2,
+  Globe,
 } from 'lucide-react';
 import { WorkCategory, WorkItem, VesselSpec, ProjectSchedule } from '../types';
 import { countWorkItems } from '../utils/workItemCounting';
@@ -33,7 +36,9 @@ import {
   LinkedSpreadsheet,
   DriveSpreadsheetItem,
   getSafeGoogleSheetUrl,
+  getSafeAppsScriptUrl,
 } from '../services/googleSheetsService';
+import appsScriptTemplateCode from '../services/appsScriptTemplate.gs?raw';
 import { User } from 'firebase/auth';
 
 interface GoogleSheetsSyncModalProps {
@@ -67,6 +72,10 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
 
   const [linkedSheet, setLinkedSheet] = useState<LinkedSpreadsheet | null>(null);
   const [sheetUrlInput, setSheetUrlInput] = useState('');
+  const [appsScriptUrlInput, setAppsScriptUrlInput] = useState('');
+  const [isLinkingAppsScript, setIsLinkingAppsScript] = useState(false);
+  const [showAppsScriptCode, setShowAppsScriptCode] = useState(false);
+  const [copiedAppsScript, setCopiedAppsScript] = useState(false);
   const [availableSheets, setAvailableSheets] = useState<string[]>([]);
   const [isLoadingTabs, setIsLoadingTabs] = useState(false);
 
@@ -99,6 +108,37 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
 
   const refreshMetadataForLinked = useCallback(
     async (linked: LinkedSpreadsheet) => {
+      if (linked.appsScriptUrl) {
+        setIsLoadingTabs(true);
+        try {
+          const data = await googleSheetsService.fetchFromAppsScriptWebApp(
+            linked.appsScriptUrl,
+            linked.sheetName
+          );
+          const tabNames = data.availableSheets.length > 0 ? data.availableSheets : [data.sheetTitle];
+          setAvailableSheets(tabNames);
+          const activeTabName =
+            linked.sheetName && tabNames.includes(linked.sheetName)
+              ? linked.sheetName
+              : tabNames[0] || data.sheetTitle;
+          const updated: LinkedSpreadsheet = {
+            ...linked,
+            spreadsheetId: data.spreadsheetId || linked.spreadsheetId,
+            spreadsheetUrl: data.spreadsheetUrl || linked.spreadsheetUrl,
+            title: data.documentTitle || linked.title,
+            sheetName: activeTabName,
+            availableSheets: tabNames,
+          };
+          googleSheetsService.saveLinkedSpreadsheet(projectId, updated);
+          setLinkedSheet(updated);
+        } catch {
+          // Non-fatal; keep existing linked metadata
+        } finally {
+          setIsLoadingTabs(false);
+        }
+        return;
+      }
+
       if (!hasGoogleAccessToken()) return;
       setIsLoadingTabs(true);
       try {
@@ -134,7 +174,10 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
       setAvailableSheets(saved?.availableSheets || (saved?.sheetName ? [saved.sheetName] : []));
       if (saved) {
         setSheetUrlInput(saved.spreadsheetUrl);
+        setAppsScriptUrlInput(saved.appsScriptUrl || '');
         refreshMetadataForLinked(saved);
+      } else {
+        setAppsScriptUrlInput('');
       }
       setGoogleUser(getCachedGoogleUser());
       setHasActiveToken(hasGoogleAccessToken());
@@ -282,6 +325,58 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
     }
   };
 
+  const handleCopyAppsScript = async () => {
+    try {
+      await navigator.clipboard.writeText(appsScriptTemplateCode);
+      setCopiedAppsScript(true);
+      onShowToast?.('Kode Apps Script (Code.gs) berhasil disalin!');
+      setTimeout(() => setCopiedAppsScript(false), 2500);
+    } catch {
+      setErrorMessage('Gagal menyalin otomatis. Silakan blok dan salin kode secara manual.');
+    }
+  };
+
+  const handleLinkAppsScriptWebApp = async () => {
+    setErrorMessage(null);
+    setSyncStatusMsg(null);
+    const safeUrl = getSafeAppsScriptUrl(appsScriptUrlInput);
+    if (!safeUrl) {
+      setErrorMessage(
+        'URL Web App Apps Script tidak valid. Pastikan berawalan https://script.google.com/macros/s/... dan berakhiran /exec'
+      );
+      return;
+    }
+
+    setIsLinkingAppsScript(true);
+    try {
+      const data = await googleSheetsService.fetchFromAppsScriptWebApp(safeUrl);
+      const sheetList =
+        data.availableSheets.length > 0 ? data.availableSheets : [data.sheetTitle];
+      const linked: LinkedSpreadsheet = {
+        spreadsheetId: data.spreadsheetId,
+        spreadsheetUrl: data.spreadsheetUrl,
+        appsScriptUrl: safeUrl,
+        title: data.documentTitle,
+        sheetName: data.sheetTitle,
+        availableSheets: sheetList,
+        lastSyncedAt: new Date().toISOString(),
+      };
+      googleSheetsService.saveLinkedSpreadsheet(projectId, linked);
+      setLinkedSheet(linked);
+      setAvailableSheets(sheetList);
+      setSheetUrlInput(linked.spreadsheetUrl);
+      setAppsScriptUrlInput(safeUrl);
+      setSyncStatusMsg(
+        `Terhubung langsung ke "${linked.title}" via Google Apps Script Web App (tanpa pop-up login).`
+      );
+      onShowToast?.('Apps Script Web App berhasil terhubung!');
+    } catch (e: any) {
+      setErrorMessage(e?.message || 'Gagal terhubung ke URL Web App Apps Script.');
+    } finally {
+      setIsLinkingAppsScript(false);
+    }
+  };
+
   const handleLinkExistingSheet = async () => {
     setErrorMessage(null);
     const parsedId = googleSheetsService.parseSpreadsheetId(sheetUrlInput);
@@ -306,11 +401,15 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
     setIsLoadingPreview(true);
     setErrorMessage(null);
     try {
-      const { rows, availableSheets: tabs, documentTitle } =
-        await googleSheetsService.fetchSpreadsheetRawData(
-          linkedSheet.spreadsheetId,
-          linkedSheet.sheetName
-        );
+      const { rows, availableSheets: tabs, documentTitle } = linkedSheet.appsScriptUrl
+        ? await googleSheetsService.fetchFromAppsScriptWebApp(
+            linkedSheet.appsScriptUrl,
+            linkedSheet.sheetName
+          )
+        : await googleSheetsService.fetchSpreadsheetRawData(
+            linkedSheet.spreadsheetId,
+            linkedSheet.sheetName
+          );
       setPreviewRows(rows.slice(0, 25));
       if (tabs.length > 0) {
         setAvailableSheets(tabs);
@@ -332,6 +431,7 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
     googleSheetsService.unlinkSpreadsheet(projectId);
     setLinkedSheet(null);
     setSheetUrlInput('');
+    setAppsScriptUrlInput('');
     setAvailableSheets([]);
     setPulledResult(null);
     setPreviewRows([]);
@@ -345,12 +445,18 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
     setErrorMessage(null);
     try {
       const { parseResult, sheetTitle, documentTitle, availableSheets: tabs } =
-        await googleSheetsService.pullAndParseWorkItems(
-          linkedSheet.spreadsheetId,
-          projectId,
-          categories,
-          linkedSheet.sheetName
-        );
+        linkedSheet.appsScriptUrl
+          ? await googleSheetsService.pullAndParseViaAppsScript(
+              linkedSheet.appsScriptUrl,
+              categories,
+              linkedSheet.sheetName
+            )
+          : await googleSheetsService.pullAndParseWorkItems(
+              linkedSheet.spreadsheetId,
+              projectId,
+              categories,
+              linkedSheet.sheetName
+            );
 
       if (!parseResult.success) {
         throw new Error(parseResult.errors.join('\n'));
@@ -405,8 +511,10 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
   const handleStartPush = async () => {
     if (!linkedSheet) return;
     setErrorMessage(null);
-    const ok = await ensureAuthorized();
-    if (!ok) return;
+    if (!linkedSheet.appsScriptUrl) {
+      const ok = await ensureAuthorized();
+      if (!ok) return;
+    }
     setShowConfirmModal('push');
   };
 
@@ -416,13 +524,21 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
     setIsPushing(true);
     setErrorMessage(null);
     try {
-      const res = await googleSheetsService.pushWorkItemsToSpreadsheet(
-        linkedSheet.spreadsheetId,
-        linkedSheet.sheetName,
-        categories,
-        workItems,
-        vessel
-      );
+      const res = linkedSheet.appsScriptUrl
+        ? await googleSheetsService.pushToAppsScriptWebApp(
+            linkedSheet.appsScriptUrl,
+            linkedSheet.sheetName,
+            categories,
+            workItems,
+            vessel
+          )
+        : await googleSheetsService.pushWorkItemsToSpreadsheet(
+            linkedSheet.spreadsheetId,
+            linkedSheet.sheetName,
+            categories,
+            workItems,
+            vessel
+          );
 
       const updated: LinkedSpreadsheet = {
         ...linkedSheet,
@@ -487,7 +603,12 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
                 <Lock className="w-3.5 h-3.5 text-slate-500" />
                 1. Koneksi Akun Google Cloud / Workspace
               </span>
-              {googleUser && hasActiveToken ? (
+              {linkedSheet?.appsScriptUrl ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 text-[11px] font-semibold">
+                  <Globe className="w-3 h-3 text-emerald-600" />
+                  Aktif via Apps Script Web App
+                </span>
+              ) : googleUser && hasActiveToken ? (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 text-[11px] font-semibold">
                   <CheckCircle2 className="w-3 h-3 text-emerald-600" />
                   Terhubung &amp; Siap Edit
@@ -497,7 +618,7 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
                   Perlu Otorisasi Ulang Sesi
                 </span>
               ) : (
-                <span className="text-[11px] text-slate-500">Belum terhubung</span>
+                <span className="text-[11px] text-slate-500">Opsional jika pakai Apps Script</span>
               )}
             </div>
 
@@ -534,8 +655,8 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
               <div className="bg-white p-3.5 rounded-lg border border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3">
                 <p className="text-xs text-slate-600 text-center sm:text-left">
                   {googleUser
-                    ? `Sesi browser untuk ${googleUser.email} perlu izin akses baru agar dapat membuat dan memperbarui Google Sheets.`
-                    : 'Hubungkan akun Google Anda untuk membuat, membuka, mengedit, dan menyinkronkan Google Sheets secara langsung.'}
+                    ? `Sesi browser untuk ${googleUser.email} perlu izin akses baru agar dapat membuat Google Sheets.`
+                    : 'Masuk dengan Google OAuth untuk membuat spreadsheet baru, atau langsung gunakan Apps Script Web App di bagian bawah tanpa pop-up login.'}
                 </p>
                 <button
                   onClick={handleGoogleLogin}
@@ -603,6 +724,11 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
                         </select>
                       ) : (
                         <strong className="text-emerald-950 font-mono">{linkedSheet.sheetName}</strong>
+                      )}
+                      {linkedSheet.appsScriptUrl && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-100 border border-emerald-300 text-emerald-900 font-semibold text-[10px]">
+                          Apps Script Web App
+                        </span>
                       )}
                     </div>
                     {linkedSheet.lastSyncedAt && (
@@ -715,11 +841,83 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
               </div>
             ) : (
               <div className="space-y-3">
+                {/* Option 0 (Firewall-safe): Connect via Google Apps Script Web App */}
+                <div className="p-3.5 rounded-xl bg-amber-50/60 border border-amber-300/80 space-y-2.5">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <h4 className="text-xs font-bold text-amber-950 flex items-center gap-1.5">
+                        <Globe className="w-3.5 h-3.5 text-amber-700" />
+                        <span>Hubungkan via Google Apps Script Web App (Tanpa Login Pop-up)</span>
+                      </h4>
+                      <p className="text-[11px] text-slate-700 mt-0.5">
+                        Cocok jika jaringan kantor memblokir pop-up Google/Firebase. Mendukung Pull &amp; Push dua arah langsung ke Spreadsheet Anda.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowAppsScriptCode((prev) => !prev)}
+                      className="px-2.5 py-1 bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0 transition-colors"
+                    >
+                      <Code2 className="w-3.5 h-3.5" />
+                      <span>{showAppsScriptCode ? 'Sembunyikan Code.gs' : 'Lihat & Salin Code.gs'}</span>
+                    </button>
+                  </div>
+
+                  {showAppsScriptCode && (
+                    <div className="bg-slate-900 text-slate-100 rounded-xl p-3 space-y-2 border border-slate-700">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] text-amber-300 font-semibold">
+                          1. Tempel ke Code.gs &rarr; 2. Deploy Web App (Who has access: Anyone) &rarr; 3. Tempel URL /exec di bawah
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleCopyAppsScript}
+                          className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                        >
+                          {copiedAppsScript ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                          <span>{copiedAppsScript ? 'Tersalin!' : 'Salin Kode Code.gs'}</span>
+                        </button>
+                      </div>
+                      <pre className="text-[10px] font-mono text-emerald-200 max-h-40 overflow-auto whitespace-pre-wrap bg-slate-950/70 p-2.5 rounded-lg border border-slate-800">
+                        {appsScriptTemplateCode}
+                      </pre>
+                    </div>
+                  )}
+
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={appsScriptUrlInput}
+                      onChange={(e) => setAppsScriptUrlInput(e.target.value)}
+                      placeholder="Tempel URL Web App (https://script.google.com/macros/s/.../exec)"
+                      className="flex-1 px-3 py-1.5 text-xs bg-white border border-amber-300 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-amber-500 font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleLinkAppsScriptWebApp}
+                      disabled={isLinkingAppsScript}
+                      className="px-3.5 py-1.5 bg-[#03442C] hover:bg-[#04593A] text-white rounded-lg text-xs font-bold cursor-pointer shrink-0 inline-flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      {isLinkingAppsScript ? (
+                        <>
+                          <RefreshCw className="w-3 h-3 animate-spin text-amber-300" />
+                          <span>Menghubungkan...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Link className="w-3 h-3 text-amber-300" />
+                          <span>Hubungkan Web App</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
                 {/* Option A: Create New Sheet */}
                 <div className="p-3.5 rounded-xl bg-emerald-50/50 border border-emerald-200 space-y-3">
                   <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
                     <div>
-                      <h4 className="text-xs font-bold text-emerald-950">Buat Google Spreadsheet Baru</h4>
+                      <h4 className="text-xs font-bold text-emerald-950">Buat Google Spreadsheet Baru (via OAuth)</h4>
                       <p className="text-[11px] text-slate-600 mt-0.5">
                         Membuat workbook Google Sheets lengkap dengan formula tonase BKI, kalkulasi RAB, tab Ringkasan Kapal, dan Opname untuk {vessel.name}.
                       </p>

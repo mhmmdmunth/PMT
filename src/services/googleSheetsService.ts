@@ -5,6 +5,7 @@ import { countWorkItems, getMeasurableLeafItems } from '../utils/workItemCountin
 export interface LinkedSpreadsheet {
   spreadsheetId: string;
   spreadsheetUrl: string;
+  appsScriptUrl?: string;
   title: string;
   sheetName: string;
   availableSheets?: string[];
@@ -47,6 +48,23 @@ export function getSafeGoogleSheetUrl(spreadsheetId: string, candidateUrl?: stri
     }
   }
   return `https://docs.google.com/spreadsheets/d/${cleanId}/edit`;
+}
+
+export function getSafeAppsScriptUrl(candidateUrl: string): string | null {
+  if (!candidateUrl) return null;
+  try {
+    const parsed = new URL(candidateUrl.trim());
+    if (
+      parsed.protocol === 'https:' &&
+      parsed.hostname === 'script.google.com' &&
+      /^\/macros\/s\/[a-zA-Z0-9_-]+\/exec$/.test(parsed.pathname)
+    ) {
+      return `${parsed.origin}${parsed.pathname}`;
+    }
+  } catch {
+    // invalid URL
+  }
+  return null;
 }
 
 function buildWeightFormula(it: WorkItem, rowNumber: number): string {
@@ -865,6 +883,163 @@ export class GoogleSheetsService {
     return {
       updatedCells: resData.totalUpdatedCells || values.length * 17,
       targetSheetName: targetSheet,
+    };
+  }
+
+  /**
+   * Fetch spreadsheet data & metadata directly via Google Apps Script Web App URL (no OAuth popup needed)
+   */
+  public async fetchFromAppsScriptWebApp(
+    appsScriptUrl: string,
+    sheetName?: string
+  ): Promise<{
+    spreadsheetId: string;
+    spreadsheetUrl: string;
+    documentTitle: string;
+    sheetTitle: string;
+    availableSheets: string[];
+    rows: string[][];
+  }> {
+    const safeUrl = getSafeAppsScriptUrl(appsScriptUrl);
+    if (!safeUrl) {
+      throw new Error(
+        'URL Web App Apps Script tidak valid. Gunakan format https://script.google.com/macros/s/.../exec'
+      );
+    }
+
+    const query = sheetName ? `?sheetName=${encodeURIComponent(sheetName)}` : '';
+    const res = await fetch(`${safeUrl}${query}`, {
+      method: 'GET',
+      redirect: 'follow',
+    });
+
+    if (!res.ok) {
+      throw new Error(`Apps Script Web App merespons HTTP ${res.status}. Pastikan akses diatur ke "Anyone".`);
+    }
+
+    const data = await res.json().catch(() => null);
+    if (!data || !data.success) {
+      throw new Error(
+        data?.error || 'Apps Script Web App belum mengembalikan JSON valid. Pastikan fungsi doGet(e) sudah dipasang & di-deploy.'
+      );
+    }
+
+    const rows: string[][] = Array.isArray(data.rows)
+      ? data.rows.map((r: any[]) =>
+          Array.isArray(r) ? r.map((c) => (c !== null && c !== undefined ? String(c).trim() : '')) : []
+        )
+      : [];
+
+    const ssId = String(data.spreadsheetId || '');
+    return {
+      spreadsheetId: ssId,
+      spreadsheetUrl: getSafeGoogleSheetUrl(ssId, data.spreadsheetUrl),
+      documentTitle: String(data.documentTitle || 'Google Spreadsheet'),
+      sheetTitle: String(data.sheetTitle || sheetName || 'Repair List & RAB'),
+      availableSheets: Array.isArray(data.availableSheets) ? data.availableSheets.map(String) : [],
+      rows,
+    };
+  }
+
+  /**
+   * Pull & parse rows directly via Google Apps Script Web App URL
+   */
+  public async pullAndParseViaAppsScript(
+    appsScriptUrl: string,
+    categories: WorkCategory[],
+    sheetName?: string
+  ) {
+    const { spreadsheetId, spreadsheetUrl, documentTitle, sheetTitle, availableSheets, rows } =
+      await this.fetchFromAppsScriptWebApp(appsScriptUrl, sheetName);
+
+    if (rows.length === 0) {
+      throw new Error('Google Spreadsheet kosong atau tidak memiliki data baris.');
+    }
+
+    const csvContent = rows
+      .map((row) =>
+        row
+          .map((c) => {
+            if (c.includes(',') || c.includes('"') || c.includes('\n')) {
+              return `"${c.replace(/"/g, '""')}"`;
+            }
+            return c;
+          })
+          .join(',')
+      )
+      .join('\n');
+
+    const virtualFile = new File([csvContent], `${sheetTitle}.csv`, { type: 'text/csv' });
+    const { parseImportFile } = await import('../utils/fileImport');
+    const parseResult = await parseImportFile(virtualFile, categories);
+
+    return {
+      spreadsheetId,
+      spreadsheetUrl,
+      documentTitle,
+      sheetTitle,
+      availableSheets,
+      parseResult,
+      rawRowCount: rows.length,
+      previewRows: rows.slice(0, 25),
+    };
+  }
+
+  /**
+   * Push work items directly into Google Sheets via Google Apps Script Web App doPost(e)
+   */
+  public async pushToAppsScriptWebApp(
+    appsScriptUrl: string,
+    sheetName: string,
+    categories: WorkCategory[],
+    workItems: WorkItem[],
+    vessel?: VesselSpec
+  ): Promise<{ updatedCells: number; targetSheetName: string }> {
+    const safeUrl = getSafeAppsScriptUrl(appsScriptUrl);
+    if (!safeUrl) {
+      throw new Error(
+        'URL Web App Apps Script tidak valid. Gunakan format https://script.google.com/macros/s/.../exec'
+      );
+    }
+
+    const { values } = buildRepairListRows(categories, workItems, 4);
+    const titleBanner = vessel
+      ? `REPAIR LIST & ESTIMASI BIAYA (RAB GALANGAN) - ${(vessel.name || 'KAPAL').toUpperCase()}`
+      : undefined;
+    const subtitleBanner = vessel
+      ? `Kapal: ${vessel.name || '-'} | No. Proyek: ${vessel.projectNo || '-'} | Kelas: ${vessel.classification || '-'} | Owner: ${vessel.companyOwner || '-'} | Sync: ${new Date().toLocaleString('id-ID')}`
+      : undefined;
+
+    // Use text/plain to send a CORS-simple POST request cleanly to Google Apps Script doPost(e)
+    const res = await fetch(safeUrl, {
+      method: 'POST',
+      redirect: 'follow',
+      headers: {
+        'Content-Type': 'text/plain;charset=utf-8',
+      },
+      body: JSON.stringify({
+        action: 'push',
+        sheetName,
+        titleBanner,
+        subtitleBanner,
+        rows: values,
+      }),
+    });
+
+    if (!res.ok) {
+      throw new Error(`Gagal mengirim ke Apps Script Web App (HTTP ${res.status}).`);
+    }
+
+    const data = await res.json().catch(() => null);
+    if (!data || !data.success) {
+      throw new Error(
+        data?.error || 'Apps Script doPost(e) gagal memperbarui sheet. Pastikan deployment terbaru aktif.'
+      );
+    }
+
+    return {
+      updatedCells: Number(data.updatedCells || values.length * 17),
+      targetSheetName: String(data.targetSheetName || sheetName),
     };
   }
 }

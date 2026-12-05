@@ -79,6 +79,14 @@ Aplikasi berjalan di `http://localhost:3000`.
 4. Build command: `npm run build` | Output directory: `dist` (file `vercel.json` sudah menyiapkan rewrite SPA dan header `application/wasm` untuk SQLite).
 5. Tambahkan domain Vercel Anda (misal `https://nama-app.vercel.app`) ke **Firebase Authentication -> Authorized domains** dan daftar Authorized JavaScript Origins di Google Cloud OAuth Client.
 
+### 5. Mode Alternatif: Google Apps Script Web App (Tanpa Login Pop-up)
+Jika jaringan perusahaan memblokir pop-up login Google/Firebase, Anda tetap dapat menyinkronkan Google Sheets secara dua arah:
+1. Buka Google Spreadsheet Anda lalu masuk ke **Extensions -> Apps Script**.
+2. Salin kode dari `src/services/appsScriptTemplate.gs` (atau langsung klik **Lihat & Salin Code.gs** di menu **Google Sheets** pada aplikasi) ke `Code.gs`.
+3. Klik **Deploy -> New deployment -> Web app** dengan **Execute as: Me** dan **Who has access: Anyone**, lalu salin URL `/exec`.
+4. Tempel URL Web App tersebut di panel **Hubungkan via Google Apps Script Web App** pada menu **Google Sheets** aplikasi.
+5. Endpoint webhook opsional `/api/apps-script/sync` dan `/api/apps-script/health` tersedia di `api/apps-script/` untuk Vercel (dapat diamankan via env `APPS_SCRIPT_SECRET`).
+
 ---
 
 ## Lisensi

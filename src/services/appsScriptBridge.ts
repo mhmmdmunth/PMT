@@ -2,35 +2,48 @@ import express from 'express';
 import cors from 'cors';
 
 export function registerAppScriptApi(app: express.Express) {
-  app.use(cors());
-  app.use(express.json({ limit: '10mb' }));
+  app.use('/api/apps-script', cors());
+  app.use('/api/apps-script', express.json({ limit: '10mb' }));
+
+  app.get('/api/apps-script/sync', (_req, res) => {
+    return res.json({
+      success: true,
+      service: 'Shipyard Google Apps Script Bridge',
+      status: 'ready',
+      serverTime: new Date().toISOString(),
+    });
+  });
 
   // Endpoint for Google Apps Script / External Webhooks to push or pull project work items
   app.post('/api/apps-script/sync', (req, res) => {
     try {
-      const { secretKey, projectId, action, workItems, vessel } = req.body || {};
+      const { secretKey, projectId, action, workItems, rows, spreadsheetId, sheetName, vessel } = req.body || {};
 
-      // Optional shared secret verification for Google Apps Script webhooks
-      const expectedSecret = process.env.APPS_SCRIPT_SECRET || 'shipyard_open_source_secret';
-      if (secretKey && secretKey !== expectedSecret) {
+      // Enforce shared secret only when APPS_SCRIPT_SECRET is configured in environment
+      const configuredSecret = process.env.APPS_SCRIPT_SECRET;
+      if (configuredSecret && secretKey !== configuredSecret) {
         return res.status(401).json({ success: false, error: 'Unauthorized: Invalid secretKey' });
       }
 
-      if (!projectId) {
-        return res.status(400).json({ success: false, error: 'Missing projectId' });
+      if (!projectId || typeof projectId !== 'string' || projectId.length > 128) {
+        return res.status(400).json({ success: false, error: 'Missing or invalid projectId' });
       }
 
       if (action === 'push') {
-        // External Google Apps Script pushing data into server
-        console.log(`[AppsScript API] Received push for project ${projectId} with ${workItems?.length || 0} items.`);
+        const rowCount = Array.isArray(rows) ? rows.length : 0;
+        const itemCount = Array.isArray(workItems) ? workItems.length : 0;
         return res.json({
           success: true,
-          message: `Successfully received ${workItems?.length || 0} work items for project ${projectId}`,
+          projectId,
+          spreadsheetId: spreadsheetId || null,
+          sheetName: sheetName || null,
+          rowsReceived: rowCount,
+          itemsReceived: itemCount,
+          message: `Successfully received ${rowCount || itemCount} entries for project ${projectId}`,
           timestamp: new Date().toISOString(),
         });
       }
 
-      // Default action: pull / status check
       return res.json({
         success: true,
         projectId,
@@ -45,6 +58,10 @@ export function registerAppScriptApi(app: express.Express) {
   });
 
   app.get('/api/apps-script/health', (_req, res) => {
-    res.json({ status: 'ok', service: 'Shipyard Google Apps Script & Sheets Webhook Bridge' });
+    res.json({
+      status: 'ok',
+      service: 'Shipyard Google Apps Script & Sheets Webhook Bridge',
+      timestamp: new Date().toISOString(),
+    });
   });
 }
