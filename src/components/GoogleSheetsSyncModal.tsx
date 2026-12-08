@@ -490,7 +490,11 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
 
   const handleConfirmPull = () => {
     if (!pulledResult || !linkedSheet) return;
-    onApplyImportedItems(pulledResult.items, importMode);
+    const projectScopedItems = pulledResult.items.map((item) => ({
+      ...item,
+      projectId,
+    }));
+    onApplyImportedItems(projectScopedItems, importMode);
 
     const updated: LinkedSpreadsheet = {
       ...linkedSheet,
@@ -788,7 +792,7 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
                                   : 'bg-slate-50/70'
                               }
                             >
-                              {row.slice(0, 15).map((cell, cIdx) => (
+                              {row.slice(0, 17).map((cell, cIdx) => (
                                 <td
                                   key={cIdx}
                                   className="px-2 py-1 border border-slate-200/70 whitespace-nowrap max-w-[180px] truncate"

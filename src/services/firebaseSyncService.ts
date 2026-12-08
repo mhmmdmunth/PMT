@@ -2,6 +2,7 @@ import { initializeApp, getApps } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
 import {
   getFirestore,
+  initializeFirestore,
   doc,
   setDoc,
   onSnapshot,
@@ -9,11 +10,25 @@ import {
   getDocs,
   collection,
   getDocFromServer,
+  Firestore,
 } from 'firebase/firestore';
 import { firebaseConfig, firestoreDatabaseId } from './firebaseConfig';
 
 const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApps()[0];
-export const db = getFirestore(app, firestoreDatabaseId);
+
+function createFirestoreInstance(): Firestore {
+  try {
+    return initializeFirestore(
+      app,
+      { experimentalForceLongPolling: true },
+      firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firestoreDatabaseId);
+  }
+}
+
+export const db = createFirestoreInstance();
 export const auth = getAuth(app);
 
 export enum OperationType {
@@ -66,6 +81,18 @@ function buildFirestoreErrorInfo(
   };
 }
 
+function isNetworkOrOfflineError(msg: string): boolean {
+  const low = msg.toLowerCase();
+  return (
+    low.includes('offline') ||
+    low.includes('timeout') ||
+    low.includes('unavailable') ||
+    low.includes('network') ||
+    low.includes('failed to fetch') ||
+    low.includes('could not reach cloud firestore')
+  );
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
@@ -73,7 +100,11 @@ export function handleFirestoreError(
   options?: { silent?: boolean }
 ): FirestoreErrorInfo {
   const errInfo = buildFirestoreErrorInfo(error, operationType, path);
-  console.error('Firestore Error:', JSON.stringify(errInfo));
+  if (options?.silent && isNetworkOrOfflineError(errInfo.error)) {
+    console.warn(`[Firestore Offline Fallback] ${operationType} ${path || ''}:`, errInfo.error);
+  } else {
+    console.error('Firestore Error:', JSON.stringify(errInfo));
+  }
   if (!options?.silent) {
     throw new Error(JSON.stringify(errInfo));
   }
@@ -144,19 +175,41 @@ function setConnectionState(next: CloudConnectionState, err: string | null = nul
   connectionListeners.forEach((cb) => cb(next, err));
 }
 
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Timeout (${timeoutMs}ms): ${label} - client offline or blocked`));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function testConnection(): Promise<void> {
   if (typeof window === 'undefined') return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    setConnectionState('offline', 'Browser is offline (using local SQLite storage)');
+    return;
+  }
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await withTimeout(getDocFromServer(doc(db, 'test', 'connection')), 8000, 'testConnection');
     setConnectionState('connected', null);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
-    if (msg.toLowerCase().includes('the client is offline') || msg.toLowerCase().includes('offline')) {
-      setConnectionState('offline', 'Client is offline (using local SQLite storage)');
+    if (isNetworkOrOfflineError(msg)) {
+      setConnectionState('offline', 'Cloud Firestore unreachable or offline (using local SQLite storage)');
     } else if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('missing or insufficient')) {
       setConnectionState('connected', null);
     } else {
-      setConnectionState('connected', null);
+      setConnectionState('error', msg);
     }
   }
 }
@@ -181,27 +234,35 @@ export const firebaseSyncService = {
   },
 
   async saveProjectData(projectId: string, data: any): Promise<string | null> {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setConnectionState('offline', 'Browser is offline');
+      return null;
+    }
     const path = `projects/${projectId}`;
     try {
       const docRef = doc(db, 'projects', projectId);
       const sanitizedData = enforcePayloadSizeLimit(cleanUndefined({ ...data, id: projectId, isDeleted: false }));
       const updatedAt = new Date().toISOString();
-      await setDoc(
-        docRef,
-        {
-          ...sanitizedData,
-          id: projectId,
-          isDeleted: false,
-          updatedAt,
-          lastClientId: CLIENT_INSTANCE_ID,
-        },
-        { merge: true }
+      await withTimeout(
+        setDoc(
+          docRef,
+          {
+            ...sanitizedData,
+            id: projectId,
+            isDeleted: false,
+            updatedAt,
+            lastClientId: CLIENT_INSTANCE_ID,
+          },
+          { merge: true }
+        ),
+        12000,
+        `saveProjectData(${projectId})`
       );
       setConnectionState('connected', null);
       return updatedAt;
     } catch (e) {
       const info = handleFirestoreError(e, OperationType.WRITE, path, { silent: true });
-      if (info.error.toLowerCase().includes('offline')) {
+      if (isNetworkOrOfflineError(info.error)) {
         setConnectionState('offline', info.error);
       } else {
         setConnectionState('error', info.error);
@@ -211,21 +272,29 @@ export const firebaseSyncService = {
   },
 
   async markProjectDeleted(projectId: string): Promise<boolean> {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setConnectionState('offline', 'Browser is offline');
+      return false;
+    }
     const path = `projects/${projectId}`;
     try {
       const docRef = doc(db, 'projects', projectId);
-      await setDoc(
-        docRef,
-        {
-          id: projectId,
-          isDeleted: true,
-          workItems: [],
-          opnameItems: [],
-          defectSurveys: [],
-          updatedAt: new Date().toISOString(),
-          lastClientId: CLIENT_INSTANCE_ID,
-        },
-        { merge: true }
+      await withTimeout(
+        setDoc(
+          docRef,
+          {
+            id: projectId,
+            isDeleted: true,
+            workItems: [],
+            opnameItems: [],
+            defectSurveys: [],
+            updatedAt: new Date().toISOString(),
+            lastClientId: CLIENT_INSTANCE_ID,
+          },
+          { merge: true }
+        ),
+        10000,
+        `markProjectDeleted(${projectId})`
       );
       setConnectionState('connected', null);
       return true;
@@ -236,10 +305,14 @@ export const firebaseSyncService = {
   },
 
   async loadProjectData(projectId: string): Promise<any | null> {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setConnectionState('offline', 'Browser is offline');
+      return null;
+    }
     const path = `projects/${projectId}`;
     try {
       const docRef = doc(db, 'projects', projectId);
-      const snap = await getDoc(docRef);
+      const snap = await withTimeout(getDoc(docRef), 12000, `loadProjectData(${projectId})`);
       setConnectionState('connected', null);
       if (snap.exists()) {
         return { id: snap.id, ...snap.data() };
@@ -247,7 +320,7 @@ export const firebaseSyncService = {
       return null;
     } catch (e) {
       const info = handleFirestoreError(e, OperationType.GET, path, { silent: true });
-      if (info.error.toLowerCase().includes('offline')) {
+      if (isNetworkOrOfflineError(info.error)) {
         setConnectionState('offline', info.error);
       }
       return null;
@@ -255,9 +328,13 @@ export const firebaseSyncService = {
   },
 
   async loadAllProjects(): Promise<any[] | null> {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setConnectionState('offline', 'Browser is offline');
+      return null;
+    }
     const path = 'projects';
     try {
-      const snap = await getDocs(collection(db, path));
+      const snap = await withTimeout(getDocs(collection(db, path)), 12000, 'loadAllProjects');
       setConnectionState('connected', null);
       const docs: any[] = [];
       snap.forEach((d) => {
@@ -266,7 +343,7 @@ export const firebaseSyncService = {
       return docs;
     } catch (e) {
       const info = handleFirestoreError(e, OperationType.LIST, path, { silent: true });
-      if (info.error.toLowerCase().includes('offline')) {
+      if (isNetworkOrOfflineError(info.error)) {
         setConnectionState('offline', info.error);
       } else {
         setConnectionState('error', info.error);
@@ -289,7 +366,7 @@ export const firebaseSyncService = {
       },
       (error) => {
         const info = handleFirestoreError(error, OperationType.LIST, path, { silent: true });
-        if (info.error.toLowerCase().includes('offline')) {
+        if (isNetworkOrOfflineError(info.error)) {
           setConnectionState('offline', info.error);
         } else {
           setConnectionState('error', info.error);
@@ -316,7 +393,7 @@ export const firebaseSyncService = {
       },
       (error) => {
         const info = handleFirestoreError(error, OperationType.GET, path, { silent: true });
-        if (info.error.toLowerCase().includes('offline')) {
+        if (isNetworkOrOfflineError(info.error)) {
           setConnectionState('offline', info.error);
         }
       }

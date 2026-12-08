@@ -774,22 +774,8 @@ export class GoogleSheetsService {
       throw new Error('Google Spreadsheet kosong atau tidak memiliki data baris.');
     }
 
-    const csvContent = rows
-      .map((row) =>
-        row
-          .map((c) => {
-            if (c.includes(',') || c.includes('"') || c.includes('\n')) {
-              return `"${c.replace(/"/g, '""')}"`;
-            }
-            return c;
-          })
-          .join(',')
-      )
-      .join('\n');
-
-    const virtualFile = new File([csvContent], `${sheetTitle}.csv`, { type: 'text/csv' });
-    const { parseImportFile } = await import('../utils/fileImport');
-    const parseResult = await parseImportFile(virtualFile, categories);
+    const { parseDirectMatrixRows } = await import('../utils/fileImport');
+    const parseResult = parseDirectMatrixRows(rows, categories, sheetTitle);
 
     return {
       documentTitle,
@@ -956,22 +942,8 @@ export class GoogleSheetsService {
       throw new Error('Google Spreadsheet kosong atau tidak memiliki data baris.');
     }
 
-    const csvContent = rows
-      .map((row) =>
-        row
-          .map((c) => {
-            if (c.includes(',') || c.includes('"') || c.includes('\n')) {
-              return `"${c.replace(/"/g, '""')}"`;
-            }
-            return c;
-          })
-          .join(',')
-      )
-      .join('\n');
-
-    const virtualFile = new File([csvContent], `${sheetTitle}.csv`, { type: 'text/csv' });
-    const { parseImportFile } = await import('../utils/fileImport');
-    const parseResult = await parseImportFile(virtualFile, categories);
+    const { parseDirectMatrixRows } = await import('../utils/fileImport');
+    const parseResult = parseDirectMatrixRows(rows, categories, sheetTitle);
 
     return {
       spreadsheetId,

@@ -70,9 +70,13 @@ function doPost(e) {
 
       // Siapkan banner judul & subtitle di baris 1-2 jika belum ada atau diperbarui
       var rows = data.rows;
-      var colCount = rows.length > 0 ? Math.max(15, rows[0].length) : 17;
+      var colCount = rows.length > 0 ? Math.max(17, rows[0].length) : 17;
 
-      sheet.getRange(4, 1, Math.max(sheet.getMaxRows() - 3, 500), colCount).clearContent();
+      var lastRow = sheet.getLastRow();
+      var clearCols = Math.max(colCount, sheet.getLastColumn(), 17);
+      if (lastRow >= 4) {
+        sheet.getRange(4, 1, lastRow - 3, clearCols).clearContent();
+      }
 
       if (data.titleBanner) {
         sheet.getRange(1, 1).setValue(data.titleBanner);
@@ -82,13 +86,26 @@ function doPost(e) {
       }
 
       if (rows.length > 0) {
-        sheet.getRange(4, 1, rows.length, rows[0].length).setValues(rows);
+        var normalizedRows = rows.map(function (r) {
+          var rowCopy = Array.isArray(r) ? r.slice(0, colCount) : [];
+          while (rowCopy.length < colCount) {
+            rowCopy.push('');
+          }
+          return rowCopy;
+        });
+
+        sheet.getRange(4, 1, normalizedRows.length, colCount).setValues(normalizedRows);
         sheet.setFrozenRows(4);
         sheet
-          .getRange(4, 1, 1, rows[0].length)
+          .getRange(4, 1, 1, colCount)
           .setBackground('#03442C')
           .setFontColor('#FFFFFF')
           .setFontWeight('bold');
+
+        if (normalizedRows.length > 1) {
+          sheet.getRange(5, 13, normalizedRows.length - 1, 1).setNumberFormat('#,##0.00');
+          sheet.getRange(5, 14, normalizedRows.length - 1, 2).setNumberFormat('#,##0');
+        }
       }
 
       return jsonOutput({

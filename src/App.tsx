@@ -380,6 +380,11 @@ export default function App() {
             }).`
           );
         }
+      } catch (err) {
+        console.warn('Manual cloud sync failed:', err);
+        if (!silent) {
+          showToast('Gagal sinkronisasi Cloud. Data tetap aman tersimpan di SQLite lokal.');
+        }
       } finally {
         setIsCloudSyncing(false);
       }
@@ -494,10 +499,10 @@ export default function App() {
           }
           setLastCloudSyncAt(new Date());
         }
+      } catch (err) {
+        console.warn('Initial cloud sync warning:', err);
       } finally {
-        if (!isCancelled) {
-          setIsCloudSyncing(false);
-        }
+        setIsCloudSyncing(false);
       }
     };
 

@@ -588,8 +588,8 @@ function detectColumnMapping(headers: string[]): DetectedColMap | null {
       s.includes('rp kg') ||
       s.includes('idr kg') ||
       s.includes('biaya satuan') ||
-      s === 'harga' ||
-      s === 'price' ||
+      s.includes('harga') ||
+      s.includes('price') ||
       s === 'cost'
     ) {
       tryAssign('unitPrice', idx);
@@ -780,7 +780,9 @@ function detectColumnMapping(headers: string[]): DetectedColMap | null {
       s.includes('item pekerjaan') ||
       s.includes('rincian') ||
       s.includes('skema struktur') ||
-      s.includes('nama pekerjaan')
+      s.includes('nama pekerjaan') ||
+      s.includes('nama item') ||
+      s.includes('work item')
     ) {
       tryAssign('description', idx);
     }
@@ -952,26 +954,60 @@ export function isCategoryBannerRow(
   const nonEmpty = rowValues.map((v) => extractCellString(v)).filter(Boolean);
   if (nonEmpty.length === 0) return { isBanner: false };
 
-  const joined = nonEmpty.join(' ').trim();
+  // Deduplicate merged cell repetitions (e.g. merged row exported across 15 columns)
+  const uniqueNonEmpty = Array.from(new Set(nonEmpty));
+  const joined = uniqueNonEmpty.join(' ').trim();
   const joinedLow = joined.toLowerCase();
+  const joinedUpper = joined.toUpperCase();
 
-  // If starts with "--- KATEGORI" or "KATEGORI ..." or "CATEGORY ..."
-  const hasBannerMarker =
+  // Never treat explicit hierarchy nodes ([AREA], [SUB-SYSTEM], [KOMPONEN]) as category banners
+  if (
+    joinedUpper.includes('[AREA]') ||
+    joinedUpper.includes('(AREA)') ||
+    joinedUpper.includes('[SUB-SYSTEM]') ||
+    joinedUpper.includes('[SUBSYSTEM]') ||
+    joinedUpper.includes('(SUB)') ||
+    joinedUpper.includes('[KOMPONEN]') ||
+    joinedUpper.includes('(KOMPONEN)')
+  ) {
+    return { isBanner: false };
+  }
+
+  // If starts with "--- KATEGORI" or "KATEGORI ..." or "CATEGORY ..." or "VII - ..." or "VII. ..."
+  const hasExplicitBannerPrefix =
     joinedLow.startsWith('kategori') ||
     joinedLow.startsWith('category') ||
     joinedLow.startsWith('---') ||
-    /^[ivxlcdm]+\s*[-:–—]/i.test(joined);
+    /^[ivxlcdm]+\s*[-:–—.]\s*[a-z]/i.test(joined);
 
-  if (hasBannerMarker) {
+  if (hasExplicitBannerPrefix) {
     const matched = matchCategory(joined, categories);
     if (matched) return { isBanner: true, matchedCategory: matched };
   }
 
-  // If very few cells filled (e.g. 1 or 2 cells) and matches category
-  if (nonEmpty.length <= 2) {
-    const matched = matchCategory(joined, categories);
-    if (matched) {
-      return { isBanner: true, matchedCategory: matched };
+  // Never treat regular Arabic numbered work items (e.g. ["1", "Docking & Undocking"]) as banners
+  const firstCell = uniqueNonEmpty[0] || '';
+  if (/^\d+(?:\.\d+)*\.?$/.test(firstCell)) {
+    return { isBanner: false };
+  }
+
+  // If 1 or 2 distinct cells filled, only treat as category banner if it's a Roman numeral + category or exact category code/name
+  if (uniqueNonEmpty.length <= 2) {
+    const isRomanFirst = /^[ivxlcdm]+$/i.test(firstCell);
+    if (isRomanFirst) {
+      const matched = matchCategory(joined, categories);
+      if (matched) return { isBanner: true, matchedCategory: matched };
+    }
+
+    const normJoined = joinedLow.replace(/[\s\-_.:]+/g, ' ').trim();
+    const exactMatch = categories.find(
+      (c) =>
+        c.code.toLowerCase().trim() === normJoined ||
+        c.name.toLowerCase().trim() === normJoined ||
+        `${c.code.toLowerCase().trim()} ${c.name.toLowerCase().trim()}` === normJoined
+    );
+    if (exactMatch) {
+      return { isBanner: true, matchedCategory: exactMatch };
     }
   }
 
@@ -994,6 +1030,12 @@ export function isSummaryOrBlankRow(rowValues: string[]): boolean {
     'TOTAL TONASE',
     'TOTAL BERAT',
     'JUMLAH TOTAL',
+    'OVERHEAD / MARGIN',
+    'OVERHEAD / PROFIT',
+    'PPN (11%)',
+    'DISIAPKAN OLEH',
+    'DIPERIKSA OLEH',
+    'DISETUJUI OLEH',
   ];
 
   if (summaryPrefixes.some((p) => joined.startsWith(p) || joined === p)) {
@@ -1157,10 +1199,25 @@ export function validateImportRows(
   rows.forEach((r, idx) => {
     const rowNum = r.rowNumber || idx + 1;
 
-    // Skip category banner rows
+    // Skip category banner rows (only when row has no physical/work-item attributes)
     if (r.isExplicitCategoryBanner) return;
-    const bannerCheck = isCategoryBannerRow([r.description, r.categoryText], categories);
-    if (bannerCheck.isBanner) return;
+    const hasWorkItemSignals = Boolean(
+      (r.itemNo && /^\d/.test(r.itemNo.trim())) ||
+      r.type ||
+      r.d1 ||
+      r.d2 ||
+      r.d3 ||
+      r.dLen ||
+      r.d4 ||
+      r.weight > 0 ||
+      r.unitPrice > 0 ||
+      r.totalPrice > 0 ||
+      (r.qty > 0 && r.unit)
+    );
+    if (!hasWorkItemSignals && !isBlankDescription(r.description)) {
+      const bannerCheck = isCategoryBannerRow([r.description], categories);
+      if (bannerCheck.isBanner) return;
+    }
 
     // Skip summary / blank rows
     const rowCells = [r.itemNo, r.description, r.categoryText, r.notes, r.remark, String(r.qty || '')];
@@ -1452,12 +1509,27 @@ export function processExtractedRows(
       continue;
     }
 
-    // Check banner check for rows where description looks like "--- KATEGORI VII: STEELWORK ---"
-    const inlineBanner = isCategoryBannerRow([r.description, r.categoryText], categories);
-    if (inlineBanner.isBanner && inlineBanner.matchedCategory) {
-      currentCategoryId = inlineBanner.matchedCategory.id;
-      categoriesFound.add(inlineBanner.matchedCategory.code);
-      continue;
+    // Check banner check only for rows without work-item signals where description looks like "--- KATEGORI VII: STEELWORK ---"
+    const hasWorkItemSignals = Boolean(
+      (r.itemNo && /^\d/.test(r.itemNo.trim())) ||
+      r.type ||
+      r.d1 ||
+      r.d2 ||
+      r.d3 ||
+      r.dLen ||
+      r.d4 ||
+      r.weight > 0 ||
+      r.unitPrice > 0 ||
+      r.totalPrice > 0 ||
+      (r.qty > 0 && r.unit)
+    );
+    if (!hasWorkItemSignals) {
+      const inlineBanner = isCategoryBannerRow([r.description], categories);
+      if (inlineBanner.isBanner && inlineBanner.matchedCategory) {
+        currentCategoryId = inlineBanner.matchedCategory.id;
+        categoriesFound.add(inlineBanner.matchedCategory.code);
+        continue;
+      }
     }
 
     // 3. Determine row's target category
@@ -1538,7 +1610,7 @@ export function processExtractedRows(
       const dLen = normalizeDimensionString(r.dLen);
       const d4 = normalizeDimensionString(r.d4);
 
-      // Physical attribute checks (material type and dimensions define a physical component)
+      // Physical attribute & measurable data checks
       const hasMaterial = Boolean(normalizedType && normalizedType.trim() !== '' && normalizedType.trim() !== '-');
       const hasDims = Boolean(
         (d1 && d1.trim() !== '') ||
@@ -1547,6 +1619,12 @@ export function processExtractedRows(
         (dLen && dLen.trim() !== '')
       );
       const isPhysicalWorkItem = hasMaterial || hasDims;
+      const hasMeasurableData = Boolean(
+        r.weight > 0 ||
+        r.unitPrice > 0 ||
+        r.totalPrice > 0 ||
+        (r.qty > 0 && r.unit && r.unit.trim() !== '' && r.unit.trim() !== '-')
+      );
 
       const trimmedItemNo = r.itemNo.trim();
       const dotCount = (trimmedItemNo.match(/\./g) || []).length;
@@ -1571,11 +1649,7 @@ export function processExtractedRows(
         itemLevel = 3;
         isAreaHeader = false;
       } else if (isPhysicalWorkItem) {
-        // Any item with physical material, dimensions, or weight is ALWAYS a Level 3 component!
-        itemLevel = 3;
-        isAreaHeader = false;
-      } else if (!isHierarchicalCategory) {
-        // Flat category (like Docking/Undocking, General Service)
+        // Any item with physical material or dimensions is ALWAYS a Level 3 component!
         itemLevel = 3;
         isAreaHeader = false;
       } else if (hasChildren) {
@@ -1590,8 +1664,16 @@ export function processExtractedRows(
           itemLevel = 3;
           isAreaHeader = false;
         }
+      } else if (hasMeasurableData) {
+        // Standalone measurable leaf item (e.g. Qty: 1, Unit: ls, Price > 0)
+        itemLevel = 3;
+        isAreaHeader = false;
+      } else if (!isHierarchicalCategory) {
+        // Flat category (like Docking/Undocking, General Service)
+        itemLevel = 3;
+        isAreaHeader = false;
       } else {
-        // No explicit tag, no physical dims, no detected children
+        // No explicit tag, no physical dims, no measurable data, no detected children
         if (dotCount === 0) {
           const hasAreaKeywords = /area|bagian|zone|daerah|lambung|bottom|deck|geladak|seksi|tank|hold|ruang/i.test(cleanDesc);
           if (hasAreaKeywords || !currentArea) {
@@ -2910,23 +2992,34 @@ export function parseClipboardTableText(
     // 1. Extract Vessel Specifications & Schedule Metadata if present in text
     const { vesselSpec, projectSchedule } = extractVesselSpecAndScheduleFromTextMatrix(rawRowsMatrix);
 
-    // 2. First attempt Shipyard CSV Matrix Parser
-    let rawRows: RawExtractedRow[] = parseShipyardCsvMatrix(rawRowsMatrix, categories);
+    // 2. Check if clipboard data has an explicit table header row (e.g. from TSV template, Excel, or Google Sheets)
+    let explicitHeaderIdx = -1;
+    let explicitColMap: DetectedColMap | null = null;
+    for (let r = 0; r < Math.min(10, rawRowsMatrix.length); r++) {
+      const rowStrings = rawRowsMatrix[r].map((c) => extractCellString(c));
+      if (rowStrings.filter(Boolean).length < 3) continue;
+      const joinedH = rowStrings.map((h) => h.toLowerCase());
+      const looksLikeHeader =
+        joinedH.some((h) => h.includes('deskripsi') || h.includes('uraian') || h.includes('work items') || h.includes('pekerjaan')) ||
+        (joinedH.some((h) => h === 'no' || h === 'no.' || h.includes('no. item') || h.includes('no item')) &&
+          joinedH.some((h) => h === 'qty' || h === 'satuan' || h === 'unit' || h.includes('harga') || h.includes('material') || h.includes('remark')));
+      if (!looksLikeHeader) continue;
 
-    // Fallback to column mapping if shipyard matrix parser yields no rows
-    if (rawRows.length === 0) {
-      let headerRowIdx = -1;
-      let colMap: DetectedColMap | null = null;
-
-      for (let r = 0; r < Math.min(6, rawRowsMatrix.length); r++) {
-        const rowStrings = rawRowsMatrix[r].map((c) => extractCellString(c));
-        const detected = detectColumnMapping(rowStrings);
-        if (detected) {
-          headerRowIdx = r;
-          colMap = detected;
-          break;
-        }
+      const detected = detectColumnMapping(rowStrings);
+      if (detected && Object.values(detected).filter((v) => v !== undefined).length >= 4) {
+        explicitHeaderIdx = r;
+        explicitColMap = detected;
+        break;
       }
+    }
+
+    // Use Shipyard CSV Matrix Parser only when no explicit table header row was detected
+    let rawRows: RawExtractedRow[] = explicitColMap ? [] : parseShipyardCsvMatrix(rawRowsMatrix, categories);
+
+    // Parse with detected column mapping (or positional fallback if shipyard matrix parser yields no rows)
+    if (rawRows.length === 0) {
+      let headerRowIdx = explicitHeaderIdx;
+      let colMap: DetectedColMap | null = explicitColMap;
 
       if (!colMap) {
         const firstRow = rawRowsMatrix[0] || [];
@@ -3034,8 +3127,10 @@ export function parseClipboardTableText(
       for (let r = startIdx; r < rawRowsMatrix.length; r++) {
         const row = rawRowsMatrix[r];
         if (!row || row.length === 0) continue;
+        if (isSummaryOrBlankRow(row)) continue;
 
         const itemNoStr = colMap.itemNo !== undefined ? extractCellString(row[colMap.itemNo]) : '';
+        const catStr = colMap.category !== undefined ? extractCellString(row[colMap.category]) : '';
         const descStr = colMap.description !== undefined ? extractCellString(row[colMap.description]) : '';
 
         const typeStr = colMap.type !== undefined ? extractCellString(row[colMap.type]) : '';
@@ -3046,14 +3141,18 @@ export function parseClipboardTableText(
         const d3Str = colMap.d3 !== undefined ? normalizeDimensionString(row[colMap.d3]) : '';
         const dLenStr = colMap.dLen !== undefined ? normalizeDimensionString(row[colMap.dLen]) : '';
         const d4Str = colMap.d4 !== undefined ? normalizeDimensionString(row[colMap.d4]) : '';
-        const qtyNum = colMap.qty !== undefined ? parseFlexibleNumber(row[colMap.qty], 'quantity') : 1;
+        const qtyNum = colMap.qty !== undefined ? parseFlexibleNumber(row[colMap.qty], 'quantity') : 0;
         const unitStr = colMap.unit !== undefined ? extractCellString(row[colMap.unit]) : '';
         const weightNum = colMap.weight !== undefined ? parseFlexibleNumber(row[colMap.weight], 'general') : 0;
         const unitPriceNum = colMap.unitPrice !== undefined ? parseFlexibleNumber(row[colMap.unitPrice], 'currency') : 0;
         const totalPriceNum = colMap.totalPrice !== undefined ? parseFlexibleNumber(row[colMap.totalPrice], 'currency') : 0;
-        const progressNum = colMap.progress !== undefined ? parseFlexibleNumber(row[colMap.progress], 'general') : undefined;
+        const progressRaw = colMap.progress !== undefined ? extractCellString(row[colMap.progress]) : '';
+        const progressNum = progressRaw !== '' ? parseFlexibleNumber(progressRaw, 'general') : undefined;
+
+        const bannerCheck = isCategoryBannerRow(row, categories);
 
         const hasAnyData = Boolean(
+          bannerCheck.isBanner ||
           itemNoStr ||
           descStr ||
           typeStr ||
@@ -3065,14 +3164,12 @@ export function parseClipboardTableText(
 
         if (!hasAnyData) continue;
 
-        const bannerCheck = isCategoryBannerRow(row, categories);
-
         rawRows.push({
           rowNumber: r + 1,
           sheetName: 'Clipboard Paste',
           itemNo: itemNoStr,
-          categoryText: bannerCheck.matchedCategory ? bannerCheck.matchedCategory.name : '',
-          description: descStr,
+          categoryText: bannerCheck.matchedCategory ? bannerCheck.matchedCategory.name : catStr,
+          description: descStr || (bannerCheck.matchedCategory ? `${bannerCheck.matchedCategory.code} - ${bannerCheck.matchedCategory.name}` : ''),
           notes: notesStr,
           remark: remarkStr,
           type: typeStr,
@@ -4044,3 +4141,191 @@ export async function generateImportTemplate(
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
 }
+
+/**
+ * Directly parses 2D array matrix from Google Sheets without CSV string conversion.
+ * Automatically detects table header row & column layout, preserves hierarchy, and extracts metadata cleanly.
+ */
+export function parseDirectMatrixRows(
+  matrix: string[][],
+  categories: WorkCategory[],
+  sheetName?: string
+): ParseResult {
+  const rawRows: RawExtractedRow[] = [];
+  let currentCategoryId = categories[0]?.id || 'cat-1';
+
+  const { vesselSpec, projectSchedule } = extractVesselSpecAndScheduleFromTextMatrix(matrix);
+
+  // 1. Dynamically locate the table header row in the top 35 rows
+  let headerRowIndex = -1;
+  let colMap: DetectedColMap | null = null;
+  let bestScore = 0;
+
+  const isMetadataBannerLine = (joinedLower: string): boolean =>
+    joinedLower.includes('repair list & estimasi biaya') ||
+    joinedLower.includes('repair list kapal') ||
+    joinedLower.includes('ringkasan proyek') ||
+    joinedLower.includes('opname & verifikasi') ||
+    joinedLower.startsWith('kapal:') ||
+    joinedLower.startsWith('disinkronkan:') ||
+    joinedLower.includes('spesifikasi kapal') ||
+    joinedLower.includes('jadwal proyek docking');
+
+  const headerScanLimit = Math.min(35, matrix.length);
+  for (let r = 0; r < headerScanLimit; r++) {
+    const row = matrix[r];
+    if (!row || row.length === 0) continue;
+    const strValues = row.map((v) => extractCellString(v).trim());
+    const nonEmptyCount = strValues.filter(Boolean).length;
+    if (nonEmptyCount < 3) continue;
+
+    const joinedLower = strValues.join(' ').toLowerCase();
+    if (isMetadataBannerLine(joinedLower)) continue;
+
+    // Score only explicit header keyword hits
+    const joinedHeaders = strValues.map((h) => h.toLowerCase());
+    const looksLikeTableHeader =
+      joinedHeaders.some((h) => h.includes('deskripsi') || h.includes('uraian') || h.includes('work items') || h.includes('pekerjaan')) ||
+      (joinedHeaders.some((h) => h === 'no' || h === 'no.' || h.includes('no. item') || h.includes('no item')) &&
+        joinedHeaders.some((h) => h === 'qty' || h === 'satuan' || h === 'unit' || h.includes('harga') || h.includes('material') || h.includes('remark')));
+
+    if (!looksLikeTableHeader) continue;
+
+    const detected = detectColumnMapping(strValues);
+    if (detected) {
+      const score = Object.values(detected).filter((v) => v !== undefined).length;
+      if (score > bestScore) {
+        bestScore = score;
+        headerRowIndex = r;
+        colMap = detected;
+      }
+    }
+  }
+
+  // Fallback to standard 17-column Google Sheets layout if no header row found
+  if (!colMap || bestScore < 3) {
+    colMap = {
+      itemNo: 0,
+      category: 1,
+      description: 2,
+      notes: 3,
+      type: 4,
+      d1: 5,
+      d2: 6,
+      d3: 7,
+      dLen: 8,
+      d4: 9,
+      qty: 10,
+      unit: 11,
+      weight: 12,
+      unitPrice: 13,
+      totalPrice: 14,
+      remark: 15,
+      progress: 16,
+    };
+  }
+
+  const startRow = headerRowIndex >= 0 ? headerRowIndex + 1 : 0;
+
+  for (let r = startRow; r < matrix.length; r++) {
+    const row = matrix[r];
+    if (!row || row.length === 0) continue;
+
+    const strValues = row.map((v) => extractCellString(v).trim());
+    const joinedLower = strValues.join(' ').toLowerCase();
+
+    // 1. Skip top metadata banner rows
+    if (isMetadataBannerLine(joinedLower)) {
+      continue;
+    }
+
+    // 2. Skip repeated table header rows (if any)
+    if (
+      (joinedLower.includes('deskripsi pekerjaan') || joinedLower.includes('work items')) &&
+      (joinedLower.includes('no. item') || joinedLower.includes('no item') || joinedLower.includes('satuan') || joinedLower.includes('remark'))
+    ) {
+      continue;
+    }
+
+    if (isSummaryOrBlankRow(strValues)) continue;
+
+    // 3. Check if row is an explicit category banner row (e.g. "VII - STEELWORK")
+    const bannerCheck = isCategoryBannerRow(strValues, categories);
+    if (bannerCheck.isBanner && bannerCheck.matchedCategory) {
+      currentCategoryId = bannerCheck.matchedCategory.id;
+      rawRows.push({
+        rowNumber: r + 1,
+        sheetName: sheetName || 'Google Sheets',
+        itemNo: strValues[colMap.itemNo] || strValues.find(Boolean) || '',
+        categoryText: bannerCheck.matchedCategory.id,
+        description: `${bannerCheck.matchedCategory.code} - ${bannerCheck.matchedCategory.name}`,
+        notes: '',
+        remark: '',
+        type: '',
+        d1: '',
+        d2: '',
+        d3: '',
+        dLen: '',
+        d4: '',
+        qty: 0,
+        unit: '',
+        weight: 0,
+        unitPrice: 0,
+        totalPrice: 0,
+        isExplicitCategoryBanner: true,
+      });
+      continue;
+    }
+
+    const itemNo = colMap.itemNo !== undefined ? strValues[colMap.itemNo] || '' : '';
+    const catText = colMap.category !== undefined ? strValues[colMap.category] || '' : '';
+    const notes = colMap.notes !== undefined ? strValues[colMap.notes] || '' : '';
+    const rawDesc = colMap.description !== undefined ? strValues[colMap.description] || '' : '';
+    const description = rawDesc || notes;
+    if (!description) continue;
+
+    const type = colMap.type !== undefined ? strValues[colMap.type] || '' : '';
+    const d1 = colMap.d1 !== undefined ? normalizeDimensionString(strValues[colMap.d1]) : '';
+    const d2 = colMap.d2 !== undefined ? normalizeDimensionString(strValues[colMap.d2]) : '';
+    const d3 = colMap.d3 !== undefined ? normalizeDimensionString(strValues[colMap.d3]) : '';
+    const dLen = colMap.dLen !== undefined ? normalizeDimensionString(strValues[colMap.dLen]) : '';
+    const d4 = colMap.d4 !== undefined ? normalizeDimensionString(strValues[colMap.d4]) : '';
+    const qty = colMap.qty !== undefined ? parseFlexibleNumber(strValues[colMap.qty], 'quantity') : 0;
+    const unit = colMap.unit !== undefined ? strValues[colMap.unit] || '' : '';
+    const weight = colMap.weight !== undefined ? parseFlexibleNumber(strValues[colMap.weight], 'general') : 0;
+    const unitPrice = colMap.unitPrice !== undefined ? parseFlexibleNumber(strValues[colMap.unitPrice], 'currency') : 0;
+    const totalPrice = colMap.totalPrice !== undefined ? parseFlexibleNumber(strValues[colMap.totalPrice], 'currency') : 0;
+    const remark = colMap.remark !== undefined ? strValues[colMap.remark] || '' : '';
+    const rawProgress = colMap.progress !== undefined ? strValues[colMap.progress] || '' : '';
+    const progress = rawProgress !== '' ? parseFlexibleNumber(rawProgress, 'general') : undefined;
+
+    rawRows.push({
+      rowNumber: r + 1,
+      sheetName: sheetName || 'Google Sheets',
+      itemNo,
+      categoryText: catText || currentCategoryId,
+      description,
+      notes: rawDesc ? notes : '',
+      remark,
+      type,
+      d1,
+      d2,
+      d3,
+      dLen,
+      d4,
+      qty,
+      unit,
+      weight,
+      unitPrice,
+      totalPrice,
+      progress,
+      isExplicitCategoryBanner: false,
+    });
+  }
+
+  return reprocessRawRows(rawRows, categories, {
+    vesselSpec,
+    projectSchedule,
+  });
+}
+
