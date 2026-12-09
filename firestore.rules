@@ -1,8 +1,69 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidProjectData(data, projectId) {
+      return data.keys().hasAll(['id', 'isDeleted', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id',
+          'vessel',
+          'schedule',
+          'categories',
+          'workItems',
+          'opnameItems',
+          'defectSurveys',
+          'signatures',
+          'status',
+          'createdAt',
+          'lastModified',
+          'extras',
+          'isDeleted',
+          'updatedAt',
+          'lastClientId',
+          'totalItemsCount',
+          'progressPercent',
+          'estimatedCost'
+        ])
+        && data.id is string
+        && data.id == projectId
+        && data.id.size() <= 128
+        && data.isDeleted is bool
+        && data.updatedAt is string
+        && data.updatedAt.size() <= 64
+        && (!('lastClientId' in data) || data.lastClientId == null || (data.lastClientId is string && data.lastClientId.size() <= 128))
+        && (!('status' in data) || data.status == null || (data.status is string && data.status.size() <= 64))
+        && (!('createdAt' in data) || data.createdAt == null || (data.createdAt is string && data.createdAt.size() <= 64))
+        && (!('lastModified' in data) || data.lastModified == null || (data.lastModified is string && data.lastModified.size() <= 64))
+        && (!('vessel' in data) || data.vessel == null || data.vessel is map)
+        && (!('schedule' in data) || data.schedule == null || data.schedule is map)
+        && (!('signatures' in data) || data.signatures == null || data.signatures is map)
+        && (!('extras' in data) || data.extras == null || data.extras is map)
+        && (!('categories' in data) || data.categories == null || (data.categories is list && data.categories.size() <= 100))
+        && (!('workItems' in data) || data.workItems == null || (data.workItems is list && data.workItems.size() <= 2000))
+        && (!('opnameItems' in data) || data.opnameItems == null || (data.opnameItems is list && data.opnameItems.size() <= 2000))
+        && (!('defectSurveys' in data) || data.defectSurveys == null || (data.defectSurveys is list && data.defectSurveys.size() <= 1000))
+        && (!('totalItemsCount' in data) || data.totalItemsCount == null || data.totalItemsCount is number)
+        && (!('progressPercent' in data) || data.progressPercent == null || data.progressPercent is number)
+        && (!('estimatedCost' in data) || data.estimatedCost == null || data.estimatedCost is number);
+    }
+
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
     match /projects/{projectId} {
-      allow read, write: if true;
+      allow get: if isValidId(projectId);
+      allow list: if true;
+      allow create, update: if isValidId(projectId) && isValidProjectData(request.resource.data, projectId);
+      allow delete: if false;
     }
   }
 }

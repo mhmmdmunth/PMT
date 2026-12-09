@@ -19,9 +19,12 @@
         "updatedAt": { "type": "string", "format": "date-time" },
         "lastClientId": { "type": "string", "maxLength": 128 },
         "isDeleted": { "type": "boolean" },
-        "extras": { "type": "object" }
+        "extras": { "type": "object" },
+        "totalItemsCount": { "type": "number" },
+        "progressPercent": { "type": "number" },
+        "estimatedCost": { "type": "number" }
       },
-      "required": ["id"]
+      "required": ["id", "isDeleted", "updatedAt"]
     }
   },
   "firestore": {
